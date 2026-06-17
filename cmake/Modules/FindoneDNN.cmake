@@ -66,6 +66,9 @@ if(NOT ONEDNN_FOUND)
   set(DNNL_EXPERIMENTAL
       TRUE
       CACHE BOOL "use one pass for oneDNN BatchNorm" FORCE)
+  set(DNNL_EXPERIMENTAL_GROUPED_MEMORY
+      TRUE
+      CACHE BOOL "enable oneDNN grouped memory and grouped GEMM" FORCE)
 
   add_subdirectory(${ONEDNN_ROOT} oneDNN EXCLUDE_FROM_ALL)
   set(ONEDNN_LIBRARY ${DNNL_LIBRARY_NAME})

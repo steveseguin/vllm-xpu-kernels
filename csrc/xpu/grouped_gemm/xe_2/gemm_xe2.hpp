@@ -93,6 +93,7 @@ CUTE_DEVICE void xe_gemm(
     ATensor const& A,  // (M,K)
     BTensor const& B,  // (N,K)
     const ElementS* Scales,
+    const float* ActivationScales,
     const ElementBI* Bias,
     DTensor& C,  // (M,N)
     Coord<int, int, cute::Underscore, int> blk_coord,
@@ -163,6 +164,8 @@ CUTE_DEVICE void xe_gemm(
   static constexpr bool is_B_fp8_type =
       std::is_same_v<ElementB, cutlass::float_e5m2_t> ||
       std::is_same_v<ElementB, cutlass::float_e4m3_t>;
+  static constexpr bool is_w8a8_int8 =
+      std::is_same_v<TA, int8_t> && std::is_same_v<TB, int8_t>;
 
   CUTE_UNROLL
   for (; k_tile_prefetch < prefetch_dist; k_tile_prefetch++) {
@@ -197,31 +200,63 @@ CUTE_DEVICE void xe_gemm(
     }
   }
 
-  if (Bias != nullptr) {
-    static constexpr auto ATOM_M =
-        get<1>(typename TiledMMA::ThrLayoutVMNK{}.shape());
-    static constexpr auto ATOM_N =
-        get<2>(typename TiledMMA::ThrLayoutVMNK{}.shape());
+  static constexpr auto ATOM_M =
+      get<1>(typename TiledMMA::ThrLayoutVMNK{}.shape());
+  static constexpr auto ATOM_N =
+      get<2>(typename TiledMMA::ThrLayoutVMNK{}.shape());
 
-    auto sg_local_n_coord = cutlass::get_sub_group_id() % ATOM_N;
+  auto sg_local_m_coord = cutlass::get_sub_group_id() / ATOM_N;
+  auto sg_local_n_coord = cutlass::get_sub_group_id() % ATOM_N;
 
-    static constexpr auto tile_m = get<0>(wg_tile);
-    static constexpr auto tile_n = get<1>(wg_tile);
+  static constexpr auto tile_m = get<0>(wg_tile);
+  static constexpr auto tile_n = get<1>(wg_tile);
 
-    // 32 * 64
-    static constexpr auto SG_M = tile_m / ATOM_M;  // BLK_M / ATOM_M;
-    static constexpr auto SG_N = tile_n / ATOM_N;  // BLK_N / ATOM_N;
+  // 32 * 64
+  static constexpr auto SG_M = tile_m / ATOM_M;  // BLK_M / ATOM_M;
+  static constexpr auto SG_N = tile_n / ATOM_N;  // BLK_N / ATOM_N;
 
-    int sg_local_id = cutlass::get_sub_group_local_id();
-    static constexpr int sg_local_range = 16;
+  int sg_local_id = cutlass::get_sub_group_local_id();
+  static constexpr int sg_local_range = 16;
 
-    int n_tile_start = wg_n * tile_n;
-    int n_sg_start = sg_local_n_coord * SG_N;
+  int m_tile_start = wg_m * tile_m;
+  int m_sg_start = sg_local_m_coord * SG_M;
+  int n_tile_start = wg_n * tile_n;
+  int n_sg_start = sg_local_n_coord * SG_N;
 
+  if constexpr (is_w8a8_int8) {
+    auto tCrC_scaled =
+        make_subgroup_tensor(
+            make_tensor_like<float>(tCrC.tensor()), tCrC.tv_layout());
     CUTLASS_PRAGMA_UNROLL
     for (int sn = 0; sn < SG_N / sg_local_range; ++sn) {
       int sg_local_n = sn * sg_local_range + sg_local_id;
-      float b_float = Bias[n_tile_start + n_sg_start + sg_local_n];
+      int col = n_tile_start + n_sg_start + sg_local_n;
+      float b_scale =
+          (Scales != nullptr && col < shape<1>(C)) ? Scales[col] : 1.0f;
+      float b_float =
+          (Bias != nullptr && col < shape<1>(C)) ? Bias[col] : 0.0f;
+      CUTLASS_PRAGMA_UNROLL
+      for (int sm = 0; sm < SG_M; ++sm) {
+        int idx = sn * SG_M + sm;
+        int row = m_tile_start + m_sg_start + sm;
+        float a_scale = (ActivationScales != nullptr && row < shape<0>(C))
+            ? ActivationScales[row]
+            : 1.0f;
+        tCrC_scaled(idx) =
+            static_cast<float>(tCrC(idx)) * a_scale * b_scale + b_float;
+      }
+    }
+    reorder(tCrC_scaled, tCrC_out);
+    copy(copy_c, tCrC_out, tCgC);
+    return;
+  }
+
+  if (Bias != nullptr) {
+    CUTLASS_PRAGMA_UNROLL
+    for (int sn = 0; sn < SG_N / sg_local_range; ++sn) {
+      int sg_local_n = sn * sg_local_range + sg_local_id;
+      int col = n_tile_start + n_sg_start + sg_local_n;
+      float b_float = col < shape<1>(C) ? Bias[col] : 0.0f;
       CUTLASS_PRAGMA_UNROLL
       for (int sm = 0; sm < SG_M; ++sm) {
         tCrC(sn * SG_M + sm) += b_float;

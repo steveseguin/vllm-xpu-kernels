@@ -52,6 +52,30 @@ torch::Tensor int4_gemm_w4a8(
     const std::optional<torch::Tensor>& g_idx,
     const std::optional<torch::Tensor>& bias);
 
+torch::Tensor int8_gemm_w8a8(
+    const torch::Tensor& A,
+    const torch::Tensor& A_scale,
+    const torch::Tensor& B,
+    const torch::Tensor& B_scale,
+    std::optional<c10::ScalarType> out_dtype,
+    const std::optional<torch::Tensor>& bias);
+
+std::tuple<torch::Tensor, torch::Tensor> per_token_quant_int8_xpu(
+    const torch::Tensor& x);
+
+std::tuple<torch::Tensor, torch::Tensor> per_token_quant_int8_xpu_out(
+    const torch::Tensor& x,
+    torch::Tensor& q,
+    torch::Tensor& scales);
+
+std::tuple<torch::Tensor, torch::Tensor> silu_and_mul_quant_int8_xpu(
+    const torch::Tensor& x);
+
+std::tuple<torch::Tensor, torch::Tensor> silu_and_mul_quant_int8_xpu_out(
+    const torch::Tensor& x,
+    torch::Tensor& q,
+    torch::Tensor& scales);
+
 #ifdef VLLM_MOE_ENABLED
 torch::Tensor cutlass_grouped_gemm_interface(
     torch::Tensor ptr_A,
@@ -65,6 +89,92 @@ torch::Tensor cutlass_grouped_gemm_interface(
     int64_t num_experts,
     bool is_B_int4,
     bool is_B_mxfp4);
+
+torch::Tensor cutlass_grouped_gemm_w8a8_int8_interface(
+    torch::Tensor ptr_A,
+    torch::Tensor ptr_A_scales,
+    torch::Tensor ptr_B,
+    torch::Tensor ptr_B_scales,
+    const c10::optional<at::Tensor>& ptr_bias,
+    torch::Tensor ptr_D,
+    torch::Tensor rows_per_expert,
+    int64_t N,
+    int64_t K,
+    int64_t num_experts);
+
+torch::Tensor cutlass_grouped_gemm_w8a8_int8_offsets_interface(
+    torch::Tensor ptr_A,
+    torch::Tensor ptr_A_scales,
+    torch::Tensor ptr_B,
+    torch::Tensor ptr_B_scales,
+    const c10::optional<at::Tensor>& ptr_bias,
+    torch::Tensor ptr_D,
+    torch::Tensor expert_first_token_offset,
+    int64_t N,
+    int64_t K,
+    int64_t num_experts);
+
+torch::Tensor cutlass_grouped_gemm_w8a8_int8_active_offsets_interface(
+    torch::Tensor ptr_A,
+    torch::Tensor ptr_A_scales,
+    torch::Tensor ptr_B,
+    torch::Tensor ptr_B_scales,
+    const c10::optional<at::Tensor>& ptr_bias,
+    torch::Tensor ptr_D,
+    torch::Tensor expert_first_token_offset,
+    torch::Tensor active_expert_ids,
+    int64_t N,
+    int64_t K,
+    int64_t num_experts,
+    int64_t num_active_experts);
+
+torch::Tensor qwen36_moe_onednn_sidecar_probe(
+    const torch::Tensor& hidden_states,
+    const torch::Tensor& topk_weights,
+    const torch::Tensor& topk_ids,
+    const torch::Tensor& w13,
+    const torch::Tensor& w13_scales,
+    const torch::Tensor& w2,
+    const torch::Tensor& w2_scales,
+    const torch::Tensor& output,
+    const torch::Tensor& remapped_hidden_states,
+    const torch::Tensor& rows_per_expert,
+    const torch::Tensor& unpermuted_row_to_permuted_row,
+    const torch::Tensor& gemm1_a,
+    const torch::Tensor& gemm1_a_scales,
+    const torch::Tensor& gemm1_output,
+    const torch::Tensor& act_output,
+    const torch::Tensor& gemm2_a,
+    const torch::Tensor& gemm2_a_scales,
+    const torch::Tensor& gemm2_output,
+    const c10::optional<at::Tensor>& onednn_grouped_offsets,
+    int64_t layer_index,
+    bool dry_create_descriptors,
+    int64_t execute_mode);
+
+torch::Tensor qwen36_rows_per_expert_offsets_int64_out(
+    torch::Tensor rows_per_expert,
+    torch::Tensor offsets);
+
+torch::Tensor qwen36_moe_w8a8_middle_layerlet(
+    torch::Tensor gemm1_a,
+    torch::Tensor gemm1_a_scales,
+    torch::Tensor w13,
+    torch::Tensor w13_scales,
+    const c10::optional<at::Tensor>& w13_bias,
+    torch::Tensor gemm1_output,
+    torch::Tensor gemm2_a,
+    torch::Tensor gemm2_a_scales,
+    torch::Tensor w2,
+    torch::Tensor w2_scales,
+    const c10::optional<at::Tensor>& w2_bias,
+    torch::Tensor gemm2_output,
+    torch::Tensor expert_first_token_offset,
+    int64_t gemm1_n,
+    int64_t gemm1_k,
+    int64_t gemm2_n,
+    int64_t gemm2_k,
+    int64_t num_experts);
 #endif
 
 std::tuple<at::Tensor, at::Tensor> deepseek_scaling_rope(

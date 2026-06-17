@@ -59,6 +59,8 @@ CUTE_DEVICE auto make_moe_tensor(T* ptr, int r, int c) {
 }
 
 template <
+    bool UseOffsets,
+    bool UseActiveExpertList,
     class GmemTiledCopyA,
     class GmemTiledCopyB,
     class GmemTiledCopyD,
@@ -75,11 +77,15 @@ CUTE_DEVICE void MoEGEMM(
     const ElementA* Activations,
     const ElementB* Weights,
     const ElementS* Scales,
+    const float* ActivationScales,
     const ElementBI* Bias,
     ElementD* Outputs,
     TiledMMA const& mma,
     const int* rows_per_expert,
+    const int64_t* expert_first_token_offset,
+    const int32_t* active_expert_ids,
     const int32_t num_experts,
+    const int32_t num_active_experts,
     const int32_t group_size,
     const int32_t gemm_n,
     const int32_t gemm_k,
@@ -91,6 +97,8 @@ CUTE_DEVICE void MoEGEMM(
   static constexpr bool is_B_mxfp4 = (std::is_same_v<ElementB, uint8_t>) &&
                                      (std::is_same_v<ElementS, uint8_t>);
   static constexpr bool is_B_4bits = std::is_same_v<ElementB, uint8_t>;
+  static constexpr bool is_w8a8_int8 =
+      std::is_same_v<ElementA, int8_t> && std::is_same_v<ElementB, int8_t>;
 
   auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
   auto wg_tile = mma.tile_mnk();
@@ -119,9 +127,25 @@ CUTE_DEVICE void MoEGEMM(
       slm_mem_const.template get_multi_ptr<sycl::access::decorated::no>()
           .get());
 
-  for (int i = 0; i < num_experts; ++i) {
-    int gemm_m = rows_per_expert[i];
-    int cumsum_rows_for_experts = pre_rows + gemm_m;
+  const int expert_loop_count =
+      UseActiveExpertList ? num_active_experts : num_experts;
+  for (int loop_i = 0; loop_i < expert_loop_count; ++loop_i) {
+    int i = loop_i;
+    if constexpr (UseActiveExpertList) {
+      i = active_expert_ids[loop_i];
+    }
+    int gemm_m;
+    int cumsum_rows_for_experts;
+    if constexpr (UseOffsets) {
+      int64_t start = expert_first_token_offset[i];
+      int64_t end = expert_first_token_offset[i + 1];
+      pre_rows = static_cast<int>(start);
+      gemm_m = static_cast<int>(end - start);
+      cumsum_rows_for_experts = static_cast<int>(end);
+    } else {
+      gemm_m = rows_per_expert[i];
+      cumsum_rows_for_experts = pre_rows + gemm_m;
+    }
     int cumsum_tiles_for_experts =
         (gemm_m + wg_tile_m - 1) / wg_tile_m + pre_tiles;
 
@@ -140,12 +164,20 @@ CUTE_DEVICE void MoEGEMM(
     }
     ElementA* ptr_A_curr_batch =
         const_cast<ElementA*>(Activations) + pre_rows * gemm_k;
+    const float* ptr_ActivationScales_curr_batch =
+        ActivationScales == nullptr ? nullptr : ActivationScales + pre_rows;
     ElementB* ptr_B_curr_batch = const_cast<ElementB*>(Weights) + B_offset;
     ElementD* ptr_D_curr_batch = Outputs + pre_rows * gemm_n;
-    ElementS* ptr_Scales_curr_batch = const_cast<ElementS*>(Scales) + expert_id;
-    if constexpr (is_B_4bits) {
-      ptr_Scales_curr_batch =
-          const_cast<ElementS*>(Scales) + B_offset * 2 / group_size;
+    ElementS* ptr_Scales_curr_batch = nullptr;
+    if (Scales != nullptr) {
+      ptr_Scales_curr_batch = const_cast<ElementS*>(Scales) + expert_id;
+      if constexpr (is_B_4bits) {
+        ptr_Scales_curr_batch =
+            const_cast<ElementS*>(Scales) + B_offset * 2 / group_size;
+      } else if constexpr (is_w8a8_int8) {
+        ptr_Scales_curr_batch =
+            const_cast<ElementS*>(Scales) + expert_id * gemm_n;
+      }
     }
     ElementBI* ptr_Bias_curr_batch = nullptr;
     if (Bias != static_cast<ElementBI*>(nullptr)) {
@@ -199,6 +231,7 @@ CUTE_DEVICE void MoEGEMM(
             A_tensor,
             B_tensor,
             ptr_Scales_curr_batch,
+            ptr_ActivationScales_curr_batch,
             ptr_Bias_curr_batch,
             D_tensor,
             tile_coord,

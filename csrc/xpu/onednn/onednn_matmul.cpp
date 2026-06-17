@@ -2,6 +2,7 @@
 #include "fp4_gemm_w4a4.h"
 #include "fp8_gemm_w8a8.h"
 #include "fp8_gemm_w8a16.h"
+#include "int8_gemm_w8a8.h"
 #include "int4_gemm_w4a16.h"
 #include "int4_gemm_w4a8.h"
 
@@ -171,5 +172,19 @@ torch::Tensor int4_gemm_w4a8(
   oneDNN::dnnl_matmul_w4a8_int4(
       result, A, A_scale, A_zp, B, B_scale, B_zp, group_size, bias);
 
+  return result;
+}
+
+torch::Tensor int8_gemm_w8a8(
+    const torch::Tensor& A,
+    const torch::Tensor& A_scale,
+    const torch::Tensor& B,
+    const torch::Tensor& B_scale,
+    std::optional<c10::ScalarType> out_dtype,
+    const std::optional<torch::Tensor>& bias_) {
+  const at::DeviceGuard device_guard(A.device());
+  torch::Tensor result = check_and_create_output_tensor(A, B, out_dtype);
+  bool is_nt = B.strides()[B.dim() - 2] == 1;
+  oneDNN::dnnl_matmul_w8a8_int8(result, A, A_scale, B, B_scale, is_nt, bias_);
   return result;
 }
