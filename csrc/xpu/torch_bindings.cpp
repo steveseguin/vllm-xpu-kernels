@@ -243,6 +243,32 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "Tensor non_spec_state_indices_tensor, int num_actual_tokens, int "
       "tp_size, bool reorder_input) -> ()");
   xpu_ops.impl("gdn_attention", torch::kXPU, &gdn_attention);
+  xpu_ops.def(
+      "gdn_attention_spec_decode(Tensor! core_attn_out, Tensor! z, Tensor "
+      "projected_states_qkvz, Tensor projected_states_ba,"
+      "int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim,"
+      "Tensor! conv_state, Tensor! ssm_state, Tensor conv_weights, Tensor? "
+      "conv_bias, str activation, Tensor A_log, Tensor dt_bias,"
+      "Tensor spec_query_start_loc, Tensor spec_state_indices_tensor, Tensor "
+      "spec_token_indices, Tensor? num_accepted_tokens, int num_spec_decodes, "
+      "int num_actual_tokens, int tp_size, bool reorder_input) -> ()");
+  xpu_ops.impl(
+      "gdn_attention_spec_decode",
+      torch::kXPU,
+      &gdn_attention_spec_decode);
+  xpu_ops.def(
+      "gdn_attention_indexed_decode(Tensor! core_attn_out, Tensor! z, Tensor "
+      "projected_states_qkvz, Tensor projected_states_ba,"
+      "int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim,"
+      "Tensor! conv_state, Tensor! ssm_state, Tensor conv_weights, Tensor? "
+      "conv_bias, str activation, Tensor A_log, Tensor dt_bias,"
+      "Tensor token_indices, Tensor state_indices, Tensor? "
+      "source_state_indices, int num_decodes, int num_actual_tokens, int "
+      "tp_size, bool reorder_input) -> ()");
+  xpu_ops.impl(
+      "gdn_attention_indexed_decode",
+      torch::kXPU,
+      &gdn_attention_indexed_decode);
 #endif
 
   // for empty tensor functions, we don't need dispatch key like torch::kXPU

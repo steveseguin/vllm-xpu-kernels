@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include <sycl/sycl.hpp>
 #include <torch/all.h>
 
@@ -6,6 +8,7 @@
 
 #include "causal_conv1d.hpp"
 #include "gated_delta_rule.hpp"
+#include "spec_decode.hpp"
 #ifdef VLLM_XPU_ENABLE_XE2
   #include "xe_2/chunk_causal_conv1d_xe2.hpp"
   #include "xe_2/chunk_gated_delta_rule_xe2.h"
@@ -262,4 +265,395 @@ void gdn_attention(
   NATIVE_LAUNCHER;
 #endif
 #undef NATIVE_LAUNCHER
+}
+
+void gdn_attention_indexed_decode(
+    torch::Tensor&
+        core_attn_out,  // [total_seqlen, num_v_heads / tp_size, head_v_dim]
+    torch::Tensor& z,   // [total_seqlen, num_v_heads / tp_size, head_v_dim]
+    const torch::Tensor&
+        projected_states_qkvz,  // [total_seqlen, num_k_heads / tp_size * (2 *
+                                // head_k_dim + 2 * head_v_dim * num_v_heads /
+                                // num_k_heads)]
+    const torch::Tensor&
+        projected_states_ba,  // [total_seqlen, num_k_heads / tp_size * (2 *
+                              // num_v_heads / num_k_heads)]
+    const int64_t num_k_heads,
+    const int64_t num_v_heads,
+    const int64_t head_k_dim,
+    const int64_t head_v_dim,
+    torch::Tensor& conv_state,
+    torch::Tensor& ssm_state,
+    const torch::Tensor& conv_weights,
+    const std::optional<torch::Tensor>& conv_bias,
+    const std::string& activation,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    const torch::Tensor& token_indices,
+    const torch::Tensor& state_indices,
+    const std::optional<torch::Tensor>& source_state_indices,
+    const int64_t num_decodes,
+    const int64_t num_actual_tokens,
+    const int64_t tp_size,
+    const bool reorder_input) {
+  if (num_decodes == 0 || token_indices.numel() == 0) {
+    return;
+  }
+
+  TORCH_CHECK(
+      core_attn_out.is_contiguous(), "core_attn_out must be contiguous");
+  TORCH_CHECK(z.is_contiguous(), "z must be contiguous");
+  TORCH_CHECK(
+      projected_states_qkvz.is_contiguous(),
+      "projected_states_qkvz must be contiguous");
+  TORCH_CHECK(
+      projected_states_ba.is_contiguous(),
+      "projected_states_ba must be contiguous");
+  TORCH_CHECK(
+      conv_state[0].is_contiguous(),
+      "conv_state of each batch must be contiguous");
+  TORCH_CHECK(
+      ssm_state[0].is_contiguous(),
+      "ssm_state of each batch must be contiguous");
+  TORCH_CHECK(conv_weights.is_contiguous(), "conv_weights must be contiguous");
+  TORCH_CHECK(A_log.is_contiguous(), "A_log must be contiguous");
+  TORCH_CHECK(dt_bias.is_contiguous(), "dt_bias must be contiguous");
+  TORCH_CHECK(token_indices.is_contiguous(), "token_indices must be contiguous");
+  TORCH_CHECK(state_indices.is_contiguous(), "state_indices must be contiguous");
+  TORCH_CHECK(token_indices.scalar_type() == at::kInt);
+  TORCH_CHECK(state_indices.scalar_type() == at::kInt);
+  TORCH_CHECK(token_indices.size(0) >= num_decodes);
+  TORCH_CHECK(state_indices.size(0) >= num_decodes);
+  if (source_state_indices.has_value()) {
+    TORCH_CHECK(source_state_indices->is_contiguous());
+    TORCH_CHECK(source_state_indices->scalar_type() == at::kInt);
+    TORCH_CHECK(source_state_indices->size(0) >= num_decodes);
+  }
+
+  TORCH_CHECK(core_attn_out.size(0) >= num_actual_tokens);
+  TORCH_CHECK(core_attn_out.size(1) == num_v_heads / tp_size);
+  TORCH_CHECK(core_attn_out.size(2) == head_v_dim);
+  TORCH_CHECK(z.size(0) == core_attn_out.size(0));
+  TORCH_CHECK(z.size(1) == core_attn_out.size(1));
+  TORCH_CHECK(z.size(2) == core_attn_out.size(2));
+  TORCH_CHECK(projected_states_qkvz.size(0) >= num_actual_tokens);
+  TORCH_CHECK(projected_states_ba.size(0) >= num_actual_tokens);
+  TORCH_CHECK(
+      A_log.scalar_type() == at::kFloat,
+      "A_log dtype must be float32, but got ",
+      A_log.scalar_type());
+  TORCH_CHECK(
+      dt_bias.scalar_type() == projected_states_qkvz.scalar_type(),
+      "dt_bias dtype must match projected_states_qkvz dtype");
+
+  const int64_t local_num_k_heads = num_k_heads / tp_size;
+  const int64_t local_num_v_heads = num_v_heads / tp_size;
+  TORCH_CHECK(num_v_heads % num_k_heads == 0);
+  TORCH_CHECK(
+      projected_states_qkvz.size(1) ==
+      local_num_k_heads *
+          (2 * head_k_dim + 2 * head_v_dim * num_v_heads / num_k_heads));
+  TORCH_CHECK(projected_states_ba.size(1) == 2 * local_num_v_heads);
+  TORCH_CHECK(
+      conv_weights.size(0) ==
+      local_num_k_heads *
+          (2 * head_k_dim + head_v_dim * num_v_heads / num_k_heads));
+  TORCH_CHECK(conv_state.size(1) >= conv_weights.size(1) - 1);
+  TORCH_CHECK(conv_state.size(2) == conv_weights.size(0));
+  TORCH_CHECK(ssm_state.size(1) == local_num_v_heads);
+  TORCH_CHECK(ssm_state.size(2) == head_v_dim);
+  TORCH_CHECK(ssm_state.size(3) == head_k_dim);
+  TORCH_CHECK(head_k_dim % 32 == 0);
+
+  auto& queue = vllm::xpu::vllmGetQueue();
+  auto dtype = projected_states_qkvz.dtype();
+  auto device = projected_states_qkvz.device();
+  gdn::ActMode act_mode;
+
+  if (activation == "silu") {
+    act_mode = gdn::ActMode::silu;
+  } else if (activation == "swish") {
+    act_mode = gdn::ActMode::swish;
+  } else {
+    TORCH_CHECK(false, "Unsupported GDN activation: ", activation);
+  }
+
+  torch::Tensor q = torch::empty(
+      {num_decodes, local_num_k_heads, head_k_dim},
+      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor k = torch::empty(
+      {num_decodes, local_num_k_heads, head_k_dim},
+      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor v = torch::empty(
+      {num_decodes, local_num_v_heads, head_v_dim},
+      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor b = torch::empty(
+      {num_decodes, local_num_v_heads},
+      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor a = torch::empty(
+      {num_decodes, local_num_v_heads},
+      torch::dtype(dtype).device(device).requires_grad(false));
+
+#define INDEXED_LAUNCHER(scalar_t)                                      \
+  do {                                                                  \
+    gdn::spec_decode::causal_conv1d_indexed_decode<scalar_t>(           \
+        queue,                                                          \
+        q,                                                              \
+        k,                                                              \
+        v,                                                              \
+        z,                                                              \
+        b,                                                              \
+        a,                                                              \
+        projected_states_qkvz,                                          \
+        projected_states_ba,                                            \
+        conv_weights,                                                   \
+        conv_bias,                                                      \
+        conv_state,                                                     \
+        token_indices,                                                  \
+        state_indices,                                                  \
+        source_state_indices,                                           \
+        act_mode,                                                       \
+        num_decodes,                                                    \
+        num_actual_tokens,                                              \
+        reorder_input);                                                 \
+    gdn::spec_decode::gated_delta_rule_indexed_decode<scalar_t>(        \
+        queue,                                                          \
+        core_attn_out,                                                  \
+        q,                                                              \
+        k,                                                              \
+        v,                                                              \
+        b,                                                              \
+        a,                                                              \
+        A_log,                                                          \
+        dt_bias,                                                        \
+        ssm_state,                                                      \
+        token_indices,                                                  \
+        state_indices,                                                  \
+        source_state_indices,                                           \
+        num_decodes,                                                    \
+        num_actual_tokens);                                             \
+  } while (0)
+
+  if (dtype == at::kBFloat16) {
+    using scalar_t = sycl::ext::oneapi::bfloat16;
+    INDEXED_LAUNCHER(scalar_t);
+  } else if (dtype == at::kHalf) {
+    using scalar_t = sycl::half;
+    INDEXED_LAUNCHER(scalar_t);
+  } else {
+    using scalar_t = float;
+    INDEXED_LAUNCHER(scalar_t);
+  }
+#undef INDEXED_LAUNCHER
+}
+
+void gdn_attention_spec_decode(
+    torch::Tensor&
+        core_attn_out,  // [total_seqlen, num_v_heads / tp_size, head_v_dim]
+    torch::Tensor& z,   // [total_seqlen, num_v_heads / tp_size, head_v_dim]
+    const torch::Tensor&
+        projected_states_qkvz,  // [total_seqlen, num_k_heads / tp_size * (2 *
+                                // head_k_dim + 2 * head_v_dim * num_v_heads /
+                                // num_k_heads)]
+    const torch::Tensor&
+        projected_states_ba,  // [total_seqlen, num_k_heads / tp_size * (2 *
+                              // num_v_heads / num_k_heads)]
+    const int64_t num_k_heads,
+    const int64_t num_v_heads,
+    const int64_t head_k_dim,
+    const int64_t head_v_dim,
+    torch::Tensor&
+        conv_state,  // [cache_batch_size, width - 1, num_k_heads / tp_size * (2
+                     // * head_k_dim + head_v_dim * num_v_heads / num_k_heads)]
+    torch::Tensor& ssm_state,  // [cache_batch_size, num_v_heads / tp_size,
+                               // head_v_dim, head_k_dim]
+    const torch::Tensor&
+        conv_weights,  // [num_k_heads / tp_size * (2 * head_k_dim + head_v_dim
+                       // * num_v_heads / num_k_heads), width]
+    const std::optional<torch::Tensor>&
+        conv_bias,  // [num_k_heads / tp_size * (2 * head_k_dim + head_v_dim *
+                    // num_v_heads / num_k_heads)] or None
+    const std::string& activation,
+    const torch::Tensor& A_log,    // [num_v_heads / tp_size]
+    const torch::Tensor& dt_bias,  // [num_v_heads / tp_size]
+    const torch::Tensor& spec_query_start_loc,       // [num_spec_decodes + 1]
+    const torch::Tensor& spec_state_indices_tensor,  // [batch, num_spec + 1]
+    const torch::Tensor& spec_token_indices,         // [num_spec_tokens]
+    const std::optional<torch::Tensor>& num_accepted_tokens,
+    const int64_t num_spec_decodes,
+    const int64_t num_actual_tokens,
+    const int64_t tp_size,
+    const bool reorder_input) {
+  if (num_spec_decodes == 0 || spec_token_indices.numel() == 0) {
+    return;
+  }
+
+  TORCH_CHECK(
+      core_attn_out.is_contiguous(), "core_attn_out must be contiguous");
+  TORCH_CHECK(z.is_contiguous(), "z must be contiguous");
+  TORCH_CHECK(
+      projected_states_qkvz.is_contiguous(),
+      "projected_states_qkvz must be contiguous");
+  TORCH_CHECK(
+      projected_states_ba.is_contiguous(),
+      "projected_states_ba must be contiguous");
+  TORCH_CHECK(
+      conv_state[0].is_contiguous(),
+      "conv_state of each batch must be contiguous");
+  TORCH_CHECK(
+      ssm_state[0].is_contiguous(),
+      "ssm_state of each batch must be contiguous");
+  TORCH_CHECK(conv_weights.is_contiguous(), "conv_weights must be contiguous");
+  TORCH_CHECK(A_log.is_contiguous(), "A_log must be contiguous");
+  TORCH_CHECK(dt_bias.is_contiguous(), "dt_bias must be contiguous");
+  TORCH_CHECK(
+      spec_query_start_loc.is_contiguous(),
+      "spec_query_start_loc must be contiguous");
+  TORCH_CHECK(
+      spec_state_indices_tensor.is_contiguous(),
+      "spec_state_indices_tensor must be contiguous");
+  TORCH_CHECK(
+      spec_token_indices.is_contiguous(),
+      "spec_token_indices must be contiguous");
+  if (num_accepted_tokens.has_value()) {
+    TORCH_CHECK(
+        num_accepted_tokens->is_contiguous(),
+        "num_accepted_tokens must be contiguous");
+    TORCH_CHECK(
+        num_accepted_tokens->scalar_type() == at::kInt,
+        "num_accepted_tokens must be int32");
+    TORCH_CHECK(
+        num_accepted_tokens->size(0) >= num_spec_decodes,
+        "num_accepted_tokens must have at least num_spec_decodes entries");
+  }
+
+  TORCH_CHECK(
+      core_attn_out.size(0) >= num_actual_tokens,
+      "core_attn_out.size(0) must be >= num_actual_tokens");
+  TORCH_CHECK(core_attn_out.size(1) == num_v_heads / tp_size);
+  TORCH_CHECK(core_attn_out.size(2) == head_v_dim);
+  TORCH_CHECK(z.size(0) == core_attn_out.size(0));
+  TORCH_CHECK(z.size(1) == core_attn_out.size(1));
+  TORCH_CHECK(z.size(2) == core_attn_out.size(2));
+  TORCH_CHECK(projected_states_qkvz.size(0) >= num_actual_tokens);
+  TORCH_CHECK(projected_states_ba.size(0) >= num_actual_tokens);
+  TORCH_CHECK(spec_query_start_loc.size(0) >= num_spec_decodes + 1);
+  TORCH_CHECK(spec_state_indices_tensor.size(0) >= num_spec_decodes);
+  TORCH_CHECK(spec_state_indices_tensor.size(1) > 0);
+  TORCH_CHECK(spec_token_indices.scalar_type() == at::kInt);
+  TORCH_CHECK(spec_query_start_loc.scalar_type() == at::kInt);
+  TORCH_CHECK(spec_state_indices_tensor.scalar_type() == at::kInt);
+  TORCH_CHECK(
+      A_log.scalar_type() == at::kFloat,
+      "A_log dtype must be float32, but got ",
+      A_log.scalar_type());
+  TORCH_CHECK(
+      dt_bias.scalar_type() == projected_states_qkvz.scalar_type(),
+      "dt_bias dtype must match projected_states_qkvz dtype");
+
+  const int64_t local_num_k_heads = num_k_heads / tp_size;
+  const int64_t local_num_v_heads = num_v_heads / tp_size;
+  TORCH_CHECK(num_v_heads % num_k_heads == 0);
+  TORCH_CHECK(
+      projected_states_qkvz.size(1) ==
+      local_num_k_heads *
+          (2 * head_k_dim + 2 * head_v_dim * num_v_heads / num_k_heads));
+  TORCH_CHECK(
+      projected_states_ba.size(1) == 2 * local_num_v_heads);
+  TORCH_CHECK(
+      conv_weights.size(0) ==
+      local_num_k_heads *
+          (2 * head_k_dim + head_v_dim * num_v_heads / num_k_heads));
+  TORCH_CHECK(
+      conv_state.size(1) >= conv_weights.size(1) - 1,
+      "conv_state state length must be >= conv kernel history length");
+  TORCH_CHECK(conv_state.size(2) == conv_weights.size(0));
+  TORCH_CHECK(ssm_state.size(1) == local_num_v_heads);
+  TORCH_CHECK(ssm_state.size(2) == head_v_dim);
+  TORCH_CHECK(ssm_state.size(3) == head_k_dim);
+  TORCH_CHECK(head_k_dim % 32 == 0);
+
+  auto& queue = vllm::xpu::vllmGetQueue();
+  auto dtype = projected_states_qkvz.dtype();
+  auto device = projected_states_qkvz.device();
+  gdn::ActMode act_mode;
+
+  if (activation == "silu") {
+    act_mode = gdn::ActMode::silu;
+  } else if (activation == "swish") {
+    act_mode = gdn::ActMode::swish;
+  } else {
+    TORCH_CHECK(false, "Unsupported GDN activation: ", activation);
+  }
+
+  const int64_t total_spec_tokens = spec_token_indices.numel();
+  torch::Tensor q = torch::empty(
+      {total_spec_tokens, local_num_k_heads, head_k_dim},
+      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor k = torch::empty(
+      {total_spec_tokens, local_num_k_heads, head_k_dim},
+      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor v = torch::empty(
+      {total_spec_tokens, local_num_v_heads, head_v_dim},
+      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor b = torch::empty(
+      {total_spec_tokens, local_num_v_heads},
+      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor a = torch::empty(
+      {total_spec_tokens, local_num_v_heads},
+      torch::dtype(dtype).device(device).requires_grad(false));
+
+#define SPEC_LAUNCHER(scalar_t)                                           \
+  do {                                                                    \
+    gdn::spec_decode::causal_conv1d_spec<scalar_t>(                       \
+        queue,                                                            \
+        q,                                                                \
+        k,                                                                \
+        v,                                                                \
+        z,                                                                \
+        b,                                                                \
+        a,                                                                \
+        projected_states_qkvz,                                            \
+        projected_states_ba,                                              \
+        conv_weights,                                                     \
+        conv_bias,                                                        \
+        conv_state,                                                       \
+        spec_token_indices,                                               \
+        spec_query_start_loc,                                             \
+        spec_state_indices_tensor,                                        \
+        num_accepted_tokens,                                              \
+        act_mode,                                                         \
+        num_spec_decodes,                                                 \
+        num_actual_tokens,                                                \
+        reorder_input);                                                   \
+    gdn::spec_decode::gated_delta_rule_spec<scalar_t>(                    \
+        queue,                                                            \
+        core_attn_out,                                                    \
+        q,                                                                \
+        k,                                                                \
+        v,                                                                \
+        b,                                                                \
+        a,                                                                \
+        A_log,                                                            \
+        dt_bias,                                                          \
+        ssm_state,                                                        \
+        spec_token_indices,                                               \
+        spec_query_start_loc,                                             \
+        spec_state_indices_tensor,                                        \
+        num_accepted_tokens,                                              \
+        num_spec_decodes,                                                 \
+        num_actual_tokens);                                               \
+  } while (0)
+
+  if (dtype == at::kBFloat16) {
+    using scalar_t = sycl::ext::oneapi::bfloat16;
+    SPEC_LAUNCHER(scalar_t);
+  } else if (dtype == at::kHalf) {
+    using scalar_t = sycl::half;
+    SPEC_LAUNCHER(scalar_t);
+  } else {
+    using scalar_t = float;
+    SPEC_LAUNCHER(scalar_t);
+  }
+#undef SPEC_LAUNCHER
 }
