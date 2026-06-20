@@ -322,6 +322,45 @@ void gdn_attention_indexed_decode(
     const int64_t num_actual_tokens,
     const int64_t tp_size,
     const bool reorder_input);
+
+void gdn_replayssm_spec_decode(
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& checkpoint_state,
+    torch::Tensor& d_cache,
+    torch::Tensor& k_cache,
+    torch::Tensor& g_cache,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& ssm_state_indices,
+    const torch::Tensor& write_pos,
+    const torch::Tensor& cache_base,
+    const torch::Tensor& is_flush,
+    const int64_t max_cache_len,
+    const int64_t max_spec_len,
+    const double scale,
+    const bool use_qk_l2norm_in_kernel,
+    const int64_t null_block_id);
+
+void gdn_replayssm_commit_pending(
+    torch::Tensor& conv_state,
+    torch::Tensor& write_pos,
+    torch::Tensor& cache_base,
+    torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    const torch::Tensor& pending_len,
+    const torch::Tensor& conv_pending,
+    const torch::Tensor& num_accepted_tokens,
+    const torch::Tensor& state_indices,
+    const int64_t max_cache_len,
+    const int64_t max_spec_len,
+    const int64_t conv_base_len,
+    const int64_t null_block_id);
 #endif
 
 bool is_bmg(int64_t device_index);

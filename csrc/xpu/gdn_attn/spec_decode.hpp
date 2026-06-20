@@ -10,6 +10,29 @@
 namespace gdn {
 namespace spec_decode {
 
+enum ReplayCacheDType : int {
+  ReplayCacheFloat = 0,
+  ReplayCacheBFloat16 = 1,
+  ReplayCacheFloat16 = 2,
+};
+
+inline int replay_cache_dtype_tag(const at::ScalarType dtype) {
+  if (dtype == at::kFloat) {
+    return ReplayCacheFloat;
+  }
+  if (dtype == at::kBFloat16) {
+    return ReplayCacheBFloat16;
+  }
+  if (dtype == at::kHalf) {
+    return ReplayCacheFloat16;
+  }
+  TORCH_CHECK(
+      false,
+      "ReplaySSM cache dtype must be float32/float16/bfloat16, but got ",
+      dtype);
+  return ReplayCacheFloat;
+}
+
 template <typename T>
 struct gather_inputs_kernel {
   static constexpr int group_size = 256;
@@ -2335,11 +2358,9 @@ struct gated_delta_rule_spec_kernel {
             num_v_heads_id * head_k_dim * head_v_dim;
         for (int j = 0; j < v_dim_per_sg; ++j) {
           for (int i = 0; i < k_bucket_size; ++i) {
-            const StateT rounded =
-                static_cast<StateT>(state_local[j * k_bucket_size + i]);
             dst_state_ptr[(k_bucket_size * sg_local_id + i) +
-                          (head_v_dim_id + j) * head_k_dim] = rounded;
-            state_local[j * k_bucket_size + i] = static_cast<float>(rounded);
+                          (head_v_dim_id + j) * head_k_dim] =
+                static_cast<StateT>(state_local[j * k_bucket_size + i]);
           }
         }
       }
@@ -2811,11 +2832,9 @@ struct gdn_spec_fused_kernel {
         for (int j = 0; j < v_dim_per_sg; ++j) {
 #pragma unroll
           for (int i = 0; i < k_bucket_size; ++i) {
-            const StateT rounded =
-                static_cast<StateT>(state_local[j * k_bucket_size + i]);
             dst_state_ptr[(k_bucket_size * sg_local_id + i) +
-                          (head_v_dim_id + j) * head_k_dim] = rounded;
-            state_local[j * k_bucket_size + i] = static_cast<float>(rounded);
+                          (head_v_dim_id + j) * head_k_dim] =
+                static_cast<StateT>(state_local[j * k_bucket_size + i]);
           }
         }
 
@@ -3152,7 +3171,7 @@ void store_conv_states(
     const int num_v_heads,
     const int head_v_dim,
     const bool reorder_input) {
-  const int width = conv_states.size(1) + 1;
+  const int width = base_conv_states.size(1) + 1;
 #define STORE_WIDTH_CASE(width_value, reorder_value)                   \
   store_conv_states_launcher<T, width_value, reorder_value>(           \
       queue,                                                           \
@@ -3260,7 +3279,7 @@ void store_conv_states_exact(
     const int num_v_heads,
     const int head_v_dim,
     const bool reorder_input) {
-  const int width = conv_states.size(1) + 1;
+  const int width = base_conv_states.size(1) + 1;
 #define STORE_EXACT_WIDTH_CASE(width_value, reorder_value)                 \
   store_conv_states_exact_launcher<T, width_value, reorder_value>(         \
       queue,                                                               \
@@ -4665,6 +4684,1090 @@ void gated_delta_rule_spec(
         "ssm_state dtype must be float32/float16/bfloat16, but got ",
         ssm_state.scalar_type());
   }
+}
+
+template <
+    typename T,
+    typename StateT,
+    int k_bucket_size,
+    int MaxSpecLen,
+    int CacheLen>
+struct gdn_replayssm_spec_kernel {
+  static constexpr int sub_group_size = 32;
+  static constexpr int group_size = 256;
+  static constexpr int sg_per_group = group_size / sub_group_size;
+  static constexpr int v_dim_per_sg = 4;
+  static constexpr int v_dim_per_group = v_dim_per_sg * sg_per_group;
+  static constexpr float eps = 0.000001f;
+
+  gdn_replayssm_spec_kernel(
+      T* out,
+      const T* q,
+      const T* k,
+      const T* v,
+      const T* a,
+      const T* b,
+      const float* A_log,
+      const T* dt_bias,
+      StateT* checkpoint_state,
+      const int64_t checkpoint_stride_0,
+      const int64_t checkpoint_stride_1,
+      const int64_t checkpoint_stride_2,
+      const int64_t checkpoint_stride_3,
+      void* d_cache,
+      void* k_cache,
+      float* g_cache,
+      const int d_cache_dtype,
+      const int k_cache_dtype,
+      const int* query_start_loc,
+      const int64_t* ssm_state_indices,
+      const int* write_pos,
+      const int* cache_base,
+      const int8_t* is_flush,
+      const int num_spec_decodes,
+      const int num_k_heads,
+      const int head_k_dim,
+      const int num_v_heads,
+      const int head_v_dim,
+      const float scale,
+      const bool use_qk_l2norm,
+      const int null_block_id)
+      : out(out),
+        q(q),
+        k(k),
+        v(v),
+        a(a),
+        b(b),
+        A_log(A_log),
+        dt_bias(dt_bias),
+        checkpoint_state(checkpoint_state),
+        checkpoint_stride_0(checkpoint_stride_0),
+        checkpoint_stride_1(checkpoint_stride_1),
+        checkpoint_stride_2(checkpoint_stride_2),
+        checkpoint_stride_3(checkpoint_stride_3),
+        d_cache(d_cache),
+        k_cache(k_cache),
+        g_cache(g_cache),
+        d_cache_dtype(d_cache_dtype),
+        k_cache_dtype(k_cache_dtype),
+        query_start_loc(query_start_loc),
+        ssm_state_indices(ssm_state_indices),
+        write_pos(write_pos),
+        cache_base(cache_base),
+        is_flush(is_flush),
+        num_spec_decodes(num_spec_decodes),
+        num_k_heads(num_k_heads),
+        head_k_dim(head_k_dim),
+        num_v_heads(num_v_heads),
+        head_v_dim(head_v_dim),
+        scale(scale),
+        use_qk_l2norm(use_qk_l2norm),
+        null_block_id(null_block_id) {}
+
+  static inline sycl::nd_range<3> get_nd_range(
+      const int rows,
+      const int num_v_heads,
+      const int head_v_dim) {
+    const int num_v_bucket =
+        (head_v_dim + v_dim_per_group - 1) / v_dim_per_group;
+    sycl::range<3> local(1, 1, group_size);
+    sycl::range<3> global(rows, num_v_heads, num_v_bucket);
+    return sycl::nd_range<3>(global * local, local);
+  }
+
+  static inline float act_sigmoid(float x) {
+    return 1.0f / (1.0f + sycl::exp(-x));
+  }
+
+  static inline float act_softplus(float x) {
+    if (x <= 20.0f) {
+      return sycl::log(1.0f + sycl::exp(x));
+    }
+    return x;
+  }
+
+  static inline float load_cache_value(
+      const void* ptr,
+      const int64_t offset,
+      const int dtype) {
+    if (dtype == ReplayCacheFloat) {
+      return static_cast<const float*>(ptr)[offset];
+    }
+    if (dtype == ReplayCacheBFloat16) {
+      return static_cast<float>(
+          static_cast<const sycl::ext::oneapi::bfloat16*>(ptr)[offset]);
+    }
+    return static_cast<float>(static_cast<const sycl::half*>(ptr)[offset]);
+  }
+
+  static inline void store_cache_value(
+      void* ptr,
+      const int64_t offset,
+      const int dtype,
+      const float value) {
+    if (dtype == ReplayCacheFloat) {
+      static_cast<float*>(ptr)[offset] = value;
+    } else if (dtype == ReplayCacheBFloat16) {
+      static_cast<sycl::ext::oneapi::bfloat16*>(ptr)[offset] =
+          static_cast<sycl::ext::oneapi::bfloat16>(value);
+    } else {
+      static_cast<sycl::half*>(ptr)[offset] = static_cast<sycl::half>(value);
+    }
+  }
+
+  [[sycl::reqd_sub_group_size(sub_group_size)]] void
+  operator()(sycl::nd_item<3> item) const {
+    const int row = item.get_group(0);
+    const int v_head = item.get_group(1);
+    const int v_bucket_id = item.get_group(2);
+
+    auto sg = item.get_sub_group();
+    const int sg_id = sg.get_group_id();
+    const int sg_local_id = sg.get_local_id();
+
+    const int kv_ratio = num_v_heads / num_k_heads;
+    const int k_head = v_head / kv_ratio;
+    const int local_v_head = v_head - k_head * kv_ratio;
+    const int head_v_dim_id =
+        v_bucket_id * v_dim_per_group + sg_id * v_dim_per_sg;
+    if (row >= num_spec_decodes || head_v_dim_id >= head_v_dim) {
+      return;
+    }
+
+    const int64_t slot64 = ssm_state_indices[row];
+    if (slot64 <= static_cast<int64_t>(null_block_id)) {
+      return;
+    }
+    const int slot = static_cast<int>(slot64);
+
+    const int seq_start = query_start_loc[row];
+    const int seq_end = query_start_loc[row + 1];
+    int spec_len = seq_end - seq_start;
+    if (spec_len <= 0) {
+      return;
+    }
+    if (spec_len > MaxSpecLen) {
+      spec_len = MaxSpecLen;
+    }
+
+    const int wp = write_pos[slot];
+    const int base = cache_base[slot];
+    const bool flush = is_flush[slot] != 0;
+    const float A_log_local = -sycl::exp(A_log[v_head]);
+    const float dt_bias_local = static_cast<float>(dt_bias[v_head]);
+
+    float q_local[MaxSpecLen][k_bucket_size];
+    float k_local[MaxSpecLen][k_bucket_size];
+    float g_s[MaxSpecLen];
+    float beta_s[MaxSpecLen];
+    float G_s[MaxSpecLen];
+    float expG_s[MaxSpecLen];
+    bool valid_s[MaxSpecLen];
+
+#pragma unroll
+    for (int s = 0; s < MaxSpecLen; ++s) {
+      valid_s[s] = s < spec_len;
+      const int token = seq_start + s;
+      float q_sum = 0.0f;
+      float k_sum = 0.0f;
+#pragma unroll
+      for (int i = 0; i < k_bucket_size; ++i) {
+        const int k_dim_id = k_bucket_size * sg_local_id + i;
+        float qv = 0.0f;
+        float kv = 0.0f;
+        if (valid_s[s] && k_dim_id < head_k_dim) {
+          qv = static_cast<float>(
+              q[token * num_k_heads * head_k_dim +
+                k_head * head_k_dim + k_dim_id]);
+          kv = static_cast<float>(
+              k[token * num_k_heads * head_k_dim +
+                k_head * head_k_dim + k_dim_id]);
+        }
+        q_local[s][i] = qv;
+        k_local[s][i] = kv;
+        q_sum += qv * qv;
+        k_sum += kv * kv;
+      }
+      q_sum = sycl::reduce_over_group(sg, q_sum, sycl::plus<>());
+      k_sum = sycl::reduce_over_group(sg, k_sum, sycl::plus<>());
+      const float q_rnorm =
+          use_qk_l2norm && valid_s[s] ? 1.0f / sycl::sqrt(q_sum + eps) : 1.0f;
+      const float k_rnorm =
+          use_qk_l2norm && valid_s[s] ? 1.0f / sycl::sqrt(k_sum + eps) : 1.0f;
+#pragma unroll
+      for (int i = 0; i < k_bucket_size; ++i) {
+        q_local[s][i] =
+            static_cast<float>(static_cast<T>(q_local[s][i] * q_rnorm * scale));
+        k_local[s][i] =
+            static_cast<float>(static_cast<T>(k_local[s][i] * k_rnorm));
+      }
+
+      float g_val = 0.0f;
+      float beta_val = 0.0f;
+      if (valid_s[s]) {
+        const float a_val =
+            static_cast<float>(a[token * num_v_heads + v_head]) +
+            dt_bias_local;
+        g_val = A_log_local * act_softplus(a_val);
+        beta_val = act_sigmoid(
+            static_cast<float>(b[token * num_v_heads + v_head]));
+      }
+      g_s[s] = g_val;
+      beta_s[s] = beta_val;
+      G_s[s] = g_val + (s == 0 ? 0.0f : G_s[s - 1]);
+      expG_s[s] = sycl::exp(G_s[s]);
+    }
+
+    float state_local[v_dim_per_sg * k_bucket_size];
+    float replay_delta[v_dim_per_sg * k_bucket_size];
+    StateT* state_ptr =
+        checkpoint_state + static_cast<int64_t>(slot) * checkpoint_stride_0 +
+        static_cast<int64_t>(v_head) * checkpoint_stride_1;
+
+#pragma unroll
+    for (int j = 0; j < v_dim_per_sg; ++j) {
+      const int v_dim_id = head_v_dim_id + j;
+#pragma unroll
+      for (int i = 0; i < k_bucket_size; ++i) {
+        const int k_dim_id = k_bucket_size * sg_local_id + i;
+        float value = 0.0f;
+        if (v_dim_id < head_v_dim && k_dim_id < head_k_dim) {
+          value = static_cast<float>(static_cast<T>(static_cast<float>(
+              state_ptr[static_cast<int64_t>(v_dim_id) * checkpoint_stride_2 +
+                        static_cast<int64_t>(k_dim_id) *
+                            checkpoint_stride_3])));
+        }
+        state_local[j * k_bucket_size + i] = value;
+        replay_delta[j * k_bucket_size + i] = 0.0f;
+      }
+    }
+
+    float total_g = 0.0f;
+#pragma unroll
+    for (int c = 0; c < CacheLen; ++c) {
+      if (c < wp) {
+        const int phys = (base + c) & (CacheLen - 1);
+        total_g +=
+            g_cache[static_cast<int64_t>(slot) * num_v_heads * CacheLen +
+                    v_head * CacheLen + phys];
+      }
+    }
+    const float total_decay = sycl::exp(total_g);
+
+    float hist_q[v_dim_per_sg][MaxSpecLen];
+    float hist_k[v_dim_per_sg][MaxSpecLen];
+#pragma unroll
+    for (int j = 0; j < v_dim_per_sg; ++j) {
+#pragma unroll
+      for (int s = 0; s < MaxSpecLen; ++s) {
+        hist_q[j][s] = 0.0f;
+        hist_k[j][s] = 0.0f;
+      }
+    }
+
+    float prefix_g = 0.0f;
+#pragma unroll
+    for (int c = 0; c < CacheLen; ++c) {
+      const bool hist_valid = c < wp;
+      const int phys = (base + c) & (CacheLen - 1);
+      float g_val = 0.0f;
+      if (hist_valid) {
+        g_val =
+            g_cache[static_cast<int64_t>(slot) * num_v_heads * CacheLen +
+                    v_head * CacheLen + phys];
+      }
+      prefix_g += g_val;
+      const float replay_decay =
+          hist_valid ? sycl::exp(total_g - prefix_g) : 0.0f;
+
+      float khist[k_bucket_size];
+#pragma unroll
+      for (int i = 0; i < k_bucket_size; ++i) {
+        const int k_dim_id = k_bucket_size * sg_local_id + i;
+        float kv = 0.0f;
+        if (hist_valid && k_dim_id < head_k_dim) {
+          const int64_t k_offset =
+              static_cast<int64_t>(slot) * num_k_heads * CacheLen *
+                  head_k_dim +
+              k_head * CacheLen * head_k_dim + phys * head_k_dim + k_dim_id;
+          kv = load_cache_value(k_cache, k_offset, k_cache_dtype);
+        }
+        khist[i] = kv;
+      }
+
+      float score_q[MaxSpecLen];
+      float score_k[MaxSpecLen];
+#pragma unroll
+      for (int s = 0; s < MaxSpecLen; ++s) {
+        float sq = 0.0f;
+        float sk = 0.0f;
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+          sq += khist[i] * q_local[s][i];
+          sk += khist[i] * k_local[s][i];
+        }
+        score_q[s] = sycl::reduce_over_group(sg, sq, sycl::plus<>());
+        score_k[s] = sycl::reduce_over_group(sg, sk, sycl::plus<>());
+      }
+
+#pragma unroll
+      for (int j = 0; j < v_dim_per_sg; ++j) {
+        const int v_dim_id = head_v_dim_id + j;
+        float d_scaled = 0.0f;
+        if (hist_valid && v_dim_id < head_v_dim) {
+          const int64_t d_offset =
+              static_cast<int64_t>(slot) * num_v_heads * CacheLen *
+                  head_v_dim +
+              v_head * CacheLen * head_v_dim + phys * head_v_dim + v_dim_id;
+          const float d_val =
+              load_cache_value(d_cache, d_offset, d_cache_dtype);
+          d_scaled = static_cast<float>(static_cast<T>(d_val * replay_decay));
+        }
+#pragma unroll
+        for (int s = 0; s < MaxSpecLen; ++s) {
+          hist_q[j][s] += d_scaled * score_q[s];
+          hist_k[j][s] += d_scaled * score_k[s];
+        }
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+          replay_delta[j * k_bucket_size + i] += d_scaled * khist[i];
+        }
+      }
+    }
+
+    float state_for_hw[v_dim_per_sg * k_bucket_size];
+#pragma unroll
+    for (int j = 0; j < v_dim_per_sg; ++j) {
+      const int v_dim_id = head_v_dim_id + j;
+#pragma unroll
+      for (int i = 0; i < k_bucket_size; ++i) {
+        const int k_dim_id = k_bucket_size * sg_local_id + i;
+        const float replay_state =
+            state_local[j * k_bucket_size + i] * total_decay +
+            replay_delta[j * k_bucket_size + i];
+        state_for_hw[j * k_bucket_size + i] =
+            flush ? replay_state : state_local[j * k_bucket_size + i];
+        if (v_dim_id < head_v_dim && k_dim_id < head_k_dim) {
+          state_ptr[static_cast<int64_t>(v_dim_id) * checkpoint_stride_2 +
+                    static_cast<int64_t>(k_dim_id) * checkpoint_stride_3] =
+              static_cast<StateT>(state_for_hw[j * k_bucket_size + i]);
+        }
+      }
+    }
+
+    float hw_q[v_dim_per_sg][MaxSpecLen];
+    float hw_k[v_dim_per_sg][MaxSpecLen];
+#pragma unroll
+    for (int j = 0; j < v_dim_per_sg; ++j) {
+#pragma unroll
+      for (int s = 0; s < MaxSpecLen; ++s) {
+        float bq = 0.0f;
+        float bk = 0.0f;
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+          const float st = state_for_hw[j * k_bucket_size + i];
+          bq += st * q_local[s][i];
+          bk += st * k_local[s][i];
+        }
+        bq = sycl::reduce_over_group(sg, bq, sycl::plus<>());
+        bk = sycl::reduce_over_group(sg, bk, sycl::plus<>());
+        if (flush) {
+          hw_q[j][s] = bq;
+          hw_k[j][s] = bk;
+        } else {
+          hw_q[j][s] = total_decay * bq + hist_q[j][s];
+          hw_k[j][s] = total_decay * bk + hist_k[j][s];
+        }
+      }
+    }
+
+    float kk_mat[MaxSpecLen][MaxSpecLen];
+    float kq_mat[MaxSpecLen][MaxSpecLen];
+#pragma unroll
+    for (int i_s = 0; i_s < MaxSpecLen; ++i_s) {
+#pragma unroll
+      for (int j_s = 0; j_s < MaxSpecLen; ++j_s) {
+        float kk = 0.0f;
+        float kqv = 0.0f;
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+          kk += k_local[i_s][i] * k_local[j_s][i];
+          kqv += k_local[i_s][i] * q_local[j_s][i];
+        }
+        kk_mat[i_s][j_s] =
+            sycl::reduce_over_group(sg, kk, sycl::plus<>());
+        kq_mat[i_s][j_s] =
+            sycl::reduce_over_group(sg, kqv, sycl::plus<>());
+      }
+    }
+
+    float A_mat[MaxSpecLen][MaxSpecLen];
+    float inv_t[MaxSpecLen][MaxSpecLen];
+    float term[MaxSpecLen][MaxSpecLen];
+    float next_term[MaxSpecLen][MaxSpecLen];
+#pragma unroll
+    for (int i_s = 0; i_s < MaxSpecLen; ++i_s) {
+#pragma unroll
+      for (int j_s = 0; j_s < MaxSpecLen; ++j_s) {
+        const bool lower =
+            valid_s[i_s] && valid_s[j_s] && (i_s > j_s);
+        A_mat[i_s][j_s] =
+            lower ? beta_s[i_s] * sycl::exp(G_s[i_s] - G_s[j_s]) *
+                        kk_mat[i_s][j_s]
+                  : 0.0f;
+        inv_t[i_s][j_s] = i_s == j_s ? 1.0f : 0.0f;
+        term[i_s][j_s] = i_s == j_s ? 1.0f : 0.0f;
+        next_term[i_s][j_s] = 0.0f;
+      }
+    }
+
+#pragma unroll
+    for (int p = 1; p < MaxSpecLen; ++p) {
+#pragma unroll
+      for (int i_s = 0; i_s < MaxSpecLen; ++i_s) {
+#pragma unroll
+        for (int j_s = 0; j_s < MaxSpecLen; ++j_s) {
+          float acc = 0.0f;
+#pragma unroll
+          for (int l_s = 0; l_s < MaxSpecLen; ++l_s) {
+            acc += term[i_s][l_s] * (-A_mat[l_s][j_s]);
+          }
+          next_term[i_s][j_s] = acc;
+          inv_t[i_s][j_s] += acc;
+        }
+      }
+#pragma unroll
+      for (int i_s = 0; i_s < MaxSpecLen; ++i_s) {
+#pragma unroll
+        for (int j_s = 0; j_s < MaxSpecLen; ++j_s) {
+          term[i_s][j_s] = next_term[i_s][j_s];
+        }
+      }
+    }
+
+    float D_spec[v_dim_per_sg][MaxSpecLen];
+#pragma unroll
+    for (int j = 0; j < v_dim_per_sg; ++j) {
+#pragma unroll
+      for (int i_s = 0; i_s < MaxSpecLen; ++i_s) {
+        D_spec[j][i_s] = 0.0f;
+      }
+    }
+
+#pragma unroll
+    for (int j = 0; j < v_dim_per_sg; ++j) {
+      const int v_dim_id = head_v_dim_id + j;
+      float R[MaxSpecLen];
+#pragma unroll
+      for (int s = 0; s < MaxSpecLen; ++s) {
+        float v_val = 0.0f;
+        if (valid_s[s] && v_dim_id < head_v_dim) {
+          const int token = seq_start + s;
+          v_val = static_cast<float>(
+              v[token * num_v_heads * head_v_dim +
+                v_head * head_v_dim + v_dim_id]);
+        }
+        R[s] = beta_s[s] * (v_val - expG_s[s] * hw_k[j][s]);
+      }
+#pragma unroll
+      for (int i_s = 0; i_s < MaxSpecLen; ++i_s) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int j_s = 0; j_s < MaxSpecLen; ++j_s) {
+          acc += inv_t[j_s][i_s] * R[j_s];
+        }
+        D_spec[j][i_s] = acc;
+      }
+    }
+
+    if (sg_local_id == 0) {
+#pragma unroll
+      for (int s = 0; s < MaxSpecLen; ++s) {
+        if (!valid_s[s]) {
+          continue;
+        }
+        const int token = seq_start + s;
+#pragma unroll
+        for (int j = 0; j < v_dim_per_sg; ++j) {
+          const int v_dim_id = head_v_dim_id + j;
+          if (v_dim_id >= head_v_dim) {
+            continue;
+          }
+          float df = 0.0f;
+#pragma unroll
+          for (int j_s = 0; j_s < MaxSpecLen; ++j_s) {
+            if (valid_s[j_s] && j_s <= s) {
+              df += D_spec[j][j_s] * sycl::exp(G_s[s] - G_s[j_s]) *
+                    kq_mat[j_s][s];
+            }
+          }
+          const float out_val = expG_s[s] * hw_q[j][s] + df;
+          out[token * num_v_heads * head_v_dim +
+              v_head * head_v_dim + v_dim_id] = static_cast<T>(out_val);
+        }
+      }
+    }
+
+#pragma unroll
+    for (int s = 0; s < MaxSpecLen; ++s) {
+      const int spec_pos = wp + s;
+      const bool store_spec = valid_s[s] && spec_pos < CacheLen;
+      const int phys = (base + spec_pos) & (CacheLen - 1);
+      if (store_spec && sg_local_id == 0) {
+#pragma unroll
+        for (int j = 0; j < v_dim_per_sg; ++j) {
+          const int v_dim_id = head_v_dim_id + j;
+          if (v_dim_id < head_v_dim) {
+            const int64_t d_offset =
+                static_cast<int64_t>(slot) * num_v_heads * CacheLen *
+                    head_v_dim +
+                v_head * CacheLen * head_v_dim + phys * head_v_dim + v_dim_id;
+            store_cache_value(
+                d_cache, d_offset, d_cache_dtype, D_spec[j][s]);
+          }
+        }
+      }
+      if (store_spec && local_v_head == 0 && v_bucket_id == 0) {
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+          const int k_dim_id = k_bucket_size * sg_local_id + i;
+          if (k_dim_id < head_k_dim) {
+            const int64_t k_offset =
+                static_cast<int64_t>(slot) * num_k_heads * CacheLen *
+                    head_k_dim +
+                k_head * CacheLen * head_k_dim + phys * head_k_dim + k_dim_id;
+            store_cache_value(
+                k_cache, k_offset, k_cache_dtype, k_local[s][i]);
+          }
+        }
+      }
+      if (store_spec && item.get_local_linear_id() == 0) {
+        g_cache[static_cast<int64_t>(slot) * num_v_heads * CacheLen +
+                v_head * CacheLen + phys] = g_s[s];
+      }
+    }
+  }
+
+ private:
+  T* out;
+  const T* q;
+  const T* k;
+  const T* v;
+  const T* a;
+  const T* b;
+  const float* A_log;
+  const T* dt_bias;
+  StateT* checkpoint_state;
+  const int64_t checkpoint_stride_0;
+  const int64_t checkpoint_stride_1;
+  const int64_t checkpoint_stride_2;
+  const int64_t checkpoint_stride_3;
+  void* d_cache;
+  void* k_cache;
+  float* g_cache;
+  const int d_cache_dtype;
+  const int k_cache_dtype;
+  const int* query_start_loc;
+  const int64_t* ssm_state_indices;
+  const int* write_pos;
+  const int* cache_base;
+  const int8_t* is_flush;
+  const int num_spec_decodes;
+  const int num_k_heads;
+  const int head_k_dim;
+  const int num_v_heads;
+  const int head_v_dim;
+  const float scale;
+  const bool use_qk_l2norm;
+  const int null_block_id;
+};
+
+template <
+    typename T,
+    typename StateT,
+    int k_bucket_size,
+    int MaxSpecLen,
+    int CacheLen>
+void gdn_replayssm_spec_launcher(
+    sycl::queue& queue,
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& checkpoint_state,
+    torch::Tensor& d_cache,
+    torch::Tensor& k_cache,
+    torch::Tensor& g_cache,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& ssm_state_indices,
+    const torch::Tensor& write_pos,
+    const torch::Tensor& cache_base,
+    const torch::Tensor& is_flush,
+    const float scale,
+    const bool use_qk_l2norm,
+    const int null_block_id) {
+  using KERNEL =
+      gdn_replayssm_spec_kernel<T, StateT, k_bucket_size, MaxSpecLen, CacheLen>;
+  const int num_spec_decodes = ssm_state_indices.size(0);
+  const int d_cache_dtype = replay_cache_dtype_tag(d_cache.scalar_type());
+  const int k_cache_dtype = replay_cache_dtype_tag(k_cache.scalar_type());
+  auto range =
+      KERNEL::get_nd_range(num_spec_decodes, v.size(2), v.size(3));
+  queue.submit([&](sycl::handler& cgh) {
+    KERNEL task(
+        reinterpret_cast<T*>(out.data_ptr()),
+        reinterpret_cast<const T*>(q.data_ptr()),
+        reinterpret_cast<const T*>(k.data_ptr()),
+        reinterpret_cast<const T*>(v.data_ptr()),
+        reinterpret_cast<const T*>(a.data_ptr()),
+        reinterpret_cast<const T*>(b.data_ptr()),
+        reinterpret_cast<const float*>(A_log.data_ptr()),
+        reinterpret_cast<const T*>(dt_bias.data_ptr()),
+        reinterpret_cast<StateT*>(checkpoint_state.data_ptr()),
+        checkpoint_state.stride(0),
+        checkpoint_state.stride(1),
+        checkpoint_state.stride(2),
+        checkpoint_state.stride(3),
+        reinterpret_cast<void*>(d_cache.data_ptr()),
+        reinterpret_cast<void*>(k_cache.data_ptr()),
+        reinterpret_cast<float*>(g_cache.data_ptr()),
+        d_cache_dtype,
+        k_cache_dtype,
+        reinterpret_cast<const int*>(query_start_loc.data_ptr()),
+        reinterpret_cast<const int64_t*>(ssm_state_indices.data_ptr()),
+        reinterpret_cast<const int*>(write_pos.data_ptr()),
+        reinterpret_cast<const int*>(cache_base.data_ptr()),
+        reinterpret_cast<const int8_t*>(is_flush.data_ptr()),
+        num_spec_decodes,
+        q.size(2),
+        q.size(3),
+        v.size(2),
+        v.size(3),
+        scale,
+        use_qk_l2norm,
+        null_block_id);
+    cgh.parallel_for(range, task);
+  });
+}
+
+template <
+    typename T,
+    typename StateT,
+    int k_bucket_size,
+    int MaxSpecLen>
+void gdn_replayssm_spec_cache_dispatch(
+    sycl::queue& queue,
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& checkpoint_state,
+    torch::Tensor& d_cache,
+    torch::Tensor& k_cache,
+    torch::Tensor& g_cache,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& ssm_state_indices,
+    const torch::Tensor& write_pos,
+    const torch::Tensor& cache_base,
+    const torch::Tensor& is_flush,
+    const int max_cache_len,
+    const float scale,
+    const bool use_qk_l2norm,
+    const int null_block_id) {
+#define REPLAY_CACHE_CASE(cache_len_value)                                  \
+  gdn_replayssm_spec_launcher<T, StateT, k_bucket_size, MaxSpecLen,          \
+                              cache_len_value>(                             \
+      queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,  \
+      k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,       \
+      cache_base, is_flush, scale, use_qk_l2norm, null_block_id)
+
+  switch (max_cache_len) {
+    case 2:
+      REPLAY_CACHE_CASE(2);
+      break;
+    case 4:
+      REPLAY_CACHE_CASE(4);
+      break;
+    default:
+      TORCH_CHECK(false, "Unsupported ReplaySSM cache length: ", max_cache_len);
+  }
+#undef REPLAY_CACHE_CASE
+}
+
+template <typename T, typename StateT, int k_bucket_size>
+void gdn_replayssm_spec_len_dispatch(
+    sycl::queue& queue,
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& checkpoint_state,
+    torch::Tensor& d_cache,
+    torch::Tensor& k_cache,
+    torch::Tensor& g_cache,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& ssm_state_indices,
+    const torch::Tensor& write_pos,
+    const torch::Tensor& cache_base,
+    const torch::Tensor& is_flush,
+    const int max_cache_len,
+    const int max_spec_len,
+    const float scale,
+    const bool use_qk_l2norm,
+    const int null_block_id) {
+#define REPLAY_SPEC_CASE(spec_len_value)                                      \
+  gdn_replayssm_spec_cache_dispatch<T, StateT, k_bucket_size, spec_len_value>( \
+      queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,    \
+      k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,         \
+      cache_base, is_flush, max_cache_len, scale, use_qk_l2norm, null_block_id)
+
+  if (max_spec_len <= 1) {
+    REPLAY_SPEC_CASE(1);
+  } else if (max_spec_len <= 2) {
+    REPLAY_SPEC_CASE(2);
+  } else {
+    TORCH_CHECK(false, "Unsupported ReplaySSM max_spec_len: ", max_spec_len);
+  }
+#undef REPLAY_SPEC_CASE
+}
+
+template <typename T, typename StateT>
+void gdn_replayssm_spec_bucket_dispatch(
+    sycl::queue& queue,
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& checkpoint_state,
+    torch::Tensor& d_cache,
+    torch::Tensor& k_cache,
+    torch::Tensor& g_cache,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& ssm_state_indices,
+    const torch::Tensor& write_pos,
+    const torch::Tensor& cache_base,
+    const torch::Tensor& is_flush,
+    const int max_cache_len,
+    const int max_spec_len,
+    const float scale,
+    const bool use_qk_l2norm,
+    const int null_block_id) {
+  const int k_bucket_size = q.size(3) / 32;
+  switch (k_bucket_size) {
+    case 1:
+      gdn_replayssm_spec_len_dispatch<T, StateT, 1>(
+          queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state,
+          d_cache, k_cache, g_cache, query_start_loc, ssm_state_indices,
+          write_pos, cache_base, is_flush, max_cache_len, max_spec_len, scale,
+          use_qk_l2norm, null_block_id);
+      break;
+    case 2:
+      gdn_replayssm_spec_len_dispatch<T, StateT, 2>(
+          queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state,
+          d_cache, k_cache, g_cache, query_start_loc, ssm_state_indices,
+          write_pos, cache_base, is_flush, max_cache_len, max_spec_len, scale,
+          use_qk_l2norm, null_block_id);
+      break;
+    case 4:
+      gdn_replayssm_spec_len_dispatch<T, StateT, 4>(
+          queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state,
+          d_cache, k_cache, g_cache, query_start_loc, ssm_state_indices,
+          write_pos, cache_base, is_flush, max_cache_len, max_spec_len, scale,
+          use_qk_l2norm, null_block_id);
+      break;
+    case 8:
+      gdn_replayssm_spec_len_dispatch<T, StateT, 8>(
+          queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state,
+          d_cache, k_cache, g_cache, query_start_loc, ssm_state_indices,
+          write_pos, cache_base, is_flush, max_cache_len, max_spec_len, scale,
+          use_qk_l2norm, null_block_id);
+      break;
+    default:
+      TORCH_CHECK(false, "Unsupported ReplaySSM head_k_dim bucket: ",
+                  k_bucket_size);
+  }
+}
+
+template <typename T>
+void gdn_replayssm_spec_decode(
+    sycl::queue& queue,
+    torch::Tensor& out,
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    torch::Tensor& checkpoint_state,
+    torch::Tensor& d_cache,
+    torch::Tensor& k_cache,
+    torch::Tensor& g_cache,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& ssm_state_indices,
+    const torch::Tensor& write_pos,
+    const torch::Tensor& cache_base,
+    const torch::Tensor& is_flush,
+    const int max_cache_len,
+    const int max_spec_len,
+    const float scale,
+    const bool use_qk_l2norm,
+    const int null_block_id) {
+  if (checkpoint_state.scalar_type() == at::kFloat) {
+    gdn_replayssm_spec_bucket_dispatch<T, float>(
+        queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,
+        k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,
+        cache_base, is_flush, max_cache_len, max_spec_len, scale,
+        use_qk_l2norm, null_block_id);
+  } else if (checkpoint_state.scalar_type() == at::kBFloat16) {
+    gdn_replayssm_spec_bucket_dispatch<T, sycl::ext::oneapi::bfloat16>(
+        queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,
+        k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,
+        cache_base, is_flush, max_cache_len, max_spec_len, scale,
+        use_qk_l2norm, null_block_id);
+  } else if (checkpoint_state.scalar_type() == at::kHalf) {
+    gdn_replayssm_spec_bucket_dispatch<T, sycl::half>(
+        queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,
+        k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,
+        cache_base, is_flush, max_cache_len, max_spec_len, scale,
+        use_qk_l2norm, null_block_id);
+  } else {
+    TORCH_CHECK(
+        false,
+        "checkpoint_state dtype must be float32/float16/bfloat16, but got ",
+        checkpoint_state.scalar_type());
+  }
+}
+
+template <typename T>
+struct gdn_replayssm_commit_pending_kernel {
+  static constexpr int group_size = 256;
+
+  gdn_replayssm_commit_pending_kernel(
+      T* conv_state,
+      const int64_t conv_stride_0,
+      const int64_t conv_stride_1,
+      const int64_t conv_stride_2,
+      int* write_pos,
+      int* cache_base,
+      int8_t* is_flush,
+      int8_t* pending,
+      const int* pending_len,
+      const T* conv_pending,
+      const int64_t pending_stride_0,
+      const int64_t pending_stride_1,
+      const int64_t pending_stride_2,
+      const int* num_accepted_tokens,
+      const int64_t* state_indices,
+      const int rows,
+      const int num_slots,
+      const int conv_dim,
+      const int conv_base_len,
+      const int max_cache_len,
+      const int max_spec_len,
+      const int null_block_id)
+      : conv_state(conv_state),
+        conv_stride_0(conv_stride_0),
+        conv_stride_1(conv_stride_1),
+        conv_stride_2(conv_stride_2),
+        write_pos(write_pos),
+        cache_base(cache_base),
+        is_flush(is_flush),
+        pending(pending),
+        pending_len(pending_len),
+        conv_pending(conv_pending),
+        pending_stride_0(pending_stride_0),
+        pending_stride_1(pending_stride_1),
+        pending_stride_2(pending_stride_2),
+        num_accepted_tokens(num_accepted_tokens),
+        state_indices(state_indices),
+        rows(rows),
+        num_slots(num_slots),
+        conv_dim(conv_dim),
+        conv_base_len(conv_base_len),
+        max_cache_len(max_cache_len),
+        max_spec_len(max_spec_len),
+        null_block_id(null_block_id) {}
+
+  static inline sycl::nd_range<1> get_nd_range(
+      const int rows,
+      const int conv_dim,
+      const int conv_base_len) {
+    const int elems_per_row = std::max(1, conv_dim * conv_base_len);
+    const int total = rows * elems_per_row;
+    sycl::range<1> local(group_size);
+    sycl::range<1> global((total + group_size - 1) / group_size);
+    return sycl::nd_range<1>(global * local, local);
+  }
+
+  inline int slot_for_row(const int row) const {
+    const int64_t raw_slot = state_indices[row];
+    if (raw_slot < 0) {
+      return 0;
+    }
+    if (raw_slot >= static_cast<int64_t>(num_slots)) {
+      return num_slots - 1;
+    }
+    return static_cast<int>(raw_slot);
+  }
+
+  inline int accepted_for_row(const int row, const int slot) const {
+    const bool active =
+        state_indices[row] > static_cast<int64_t>(null_block_id) &&
+        pending[slot] != 0;
+    if (!active) {
+      return 0;
+    }
+    int accepted = num_accepted_tokens[row];
+    if (accepted < 0) {
+      accepted = 0;
+    }
+    const int prev_len = pending_len[slot];
+    if (accepted > prev_len) {
+      accepted = prev_len;
+    }
+    return accepted;
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    const int elems_per_row = sycl::max(1, conv_dim * conv_base_len);
+    const int linear = item.get_global_linear_id();
+    const int total = rows * elems_per_row;
+    if (linear >= total) {
+      return;
+    }
+
+    const int row = linear / elems_per_row;
+    const int elem = linear - row * elems_per_row;
+    const int slot = slot_for_row(row);
+    const int accepted = accepted_for_row(row, slot);
+
+    if (conv_base_len > 0 && elem < conv_dim * conv_base_len) {
+      const int state_pos = elem / conv_dim;
+      const int conv_elem = elem - state_pos * conv_dim;
+      const int source_pos = accepted + state_pos;
+      T value = T(0);
+      if (source_pos < conv_base_len) {
+        value = conv_state[static_cast<int64_t>(slot) * conv_stride_0 +
+                           static_cast<int64_t>(conv_elem) * conv_stride_1 +
+                           static_cast<int64_t>(source_pos) * conv_stride_2];
+      } else {
+        const int pending_pos = source_pos - conv_base_len;
+        value =
+            conv_pending[static_cast<int64_t>(slot) * pending_stride_0 +
+                         static_cast<int64_t>(pending_pos) * pending_stride_1 +
+                         static_cast<int64_t>(conv_elem) * pending_stride_2];
+      }
+      conv_state[static_cast<int64_t>(slot) * conv_stride_0 +
+                 static_cast<int64_t>(conv_elem) * conv_stride_1 +
+                 static_cast<int64_t>(state_pos) * conv_stride_2] = value;
+    }
+
+    if (elem == 0) {
+      const int old_wp = write_pos[slot];
+      const int old_base = cache_base[slot];
+      const bool old_flush = is_flush[slot] != 0;
+      const bool flush_now = accepted > 0 && old_flush;
+      const int new_base =
+          flush_now ? (old_base + old_wp) & (max_cache_len - 1) : old_base;
+      const int new_wp = old_flush ? accepted : old_wp + accepted;
+      const bool next_flush = (new_wp + 2 * max_spec_len) > max_cache_len;
+      write_pos[slot] = new_wp;
+      cache_base[slot] = new_base;
+      is_flush[slot] = next_flush ? int8_t(1) : int8_t(0);
+      pending[slot] = int8_t(0);
+    }
+  }
+
+ private:
+  T* conv_state;
+  const int64_t conv_stride_0;
+  const int64_t conv_stride_1;
+  const int64_t conv_stride_2;
+  int* write_pos;
+  int* cache_base;
+  int8_t* is_flush;
+  int8_t* pending;
+  const int* pending_len;
+  const T* conv_pending;
+  const int64_t pending_stride_0;
+  const int64_t pending_stride_1;
+  const int64_t pending_stride_2;
+  const int* num_accepted_tokens;
+  const int64_t* state_indices;
+  const int rows;
+  const int num_slots;
+  const int conv_dim;
+  const int conv_base_len;
+  const int max_cache_len;
+  const int max_spec_len;
+  const int null_block_id;
+};
+
+template <typename T>
+void gdn_replayssm_commit_pending(
+    sycl::queue& queue,
+    torch::Tensor& conv_state,
+    torch::Tensor& write_pos,
+    torch::Tensor& cache_base,
+    torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    const torch::Tensor& pending_len,
+    const torch::Tensor& conv_pending,
+    const torch::Tensor& num_accepted_tokens,
+    const torch::Tensor& state_indices,
+    const int max_cache_len,
+    const int max_spec_len,
+    const int conv_base_len,
+    const int null_block_id) {
+  using KERNEL = gdn_replayssm_commit_pending_kernel<T>;
+  const int rows = std::min(num_accepted_tokens.numel(), state_indices.numel());
+  if (rows <= 0) {
+    return;
+  }
+  auto range = KERNEL::get_nd_range(rows, conv_state.size(1), conv_base_len);
+  queue.submit([&](sycl::handler& cgh) {
+    KERNEL task(
+        reinterpret_cast<T*>(conv_state.data_ptr()),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        conv_state.stride(2),
+        reinterpret_cast<int*>(write_pos.data_ptr()),
+        reinterpret_cast<int*>(cache_base.data_ptr()),
+        reinterpret_cast<int8_t*>(is_flush.data_ptr()),
+        reinterpret_cast<int8_t*>(pending.data_ptr()),
+        reinterpret_cast<const int*>(pending_len.data_ptr()),
+        reinterpret_cast<const T*>(conv_pending.data_ptr()),
+        conv_pending.stride(0),
+        conv_pending.stride(1),
+        conv_pending.stride(2),
+        reinterpret_cast<const int*>(num_accepted_tokens.data_ptr()),
+        reinterpret_cast<const int64_t*>(state_indices.data_ptr()),
+        rows,
+        conv_state.size(0),
+        conv_state.size(1),
+        conv_base_len,
+        max_cache_len,
+        max_spec_len,
+        null_block_id);
+    cgh.parallel_for(range, task);
+  });
 }
 
 }  // namespace spec_decode

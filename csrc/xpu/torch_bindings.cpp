@@ -269,6 +269,28 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "gdn_attention_indexed_decode",
       torch::kXPU,
       &gdn_attention_indexed_decode);
+  xpu_ops.def(
+      "gdn_replayssm_spec_decode(Tensor! out, Tensor q, Tensor k, Tensor v, "
+      "Tensor a, Tensor b, Tensor A_log, Tensor dt_bias, Tensor! "
+      "checkpoint_state, Tensor! d_cache, Tensor! k_cache, Tensor! g_cache, "
+      "Tensor query_start_loc, Tensor ssm_state_indices, Tensor write_pos, "
+      "Tensor cache_base, Tensor is_flush, int max_cache_len, int "
+      "max_spec_len, float scale, bool use_qk_l2norm_in_kernel, int "
+      "null_block_id) -> ()");
+  xpu_ops.impl(
+      "gdn_replayssm_spec_decode",
+      torch::kXPU,
+      &gdn_replayssm_spec_decode);
+  xpu_ops.def(
+      "gdn_replayssm_commit_pending(Tensor! conv_state, Tensor! write_pos, "
+      "Tensor! cache_base, Tensor! is_flush, Tensor! pending, Tensor "
+      "pending_len, Tensor conv_pending, Tensor num_accepted_tokens, Tensor "
+      "state_indices, int max_cache_len, int max_spec_len, int conv_base_len, "
+      "int null_block_id) -> ()");
+  xpu_ops.impl(
+      "gdn_replayssm_commit_pending",
+      torch::kXPU,
+      &gdn_replayssm_commit_pending);
 #endif
 
   // for empty tensor functions, we don't need dispatch key like torch::kXPU
