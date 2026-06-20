@@ -731,6 +731,146 @@ void gdn_attention_spec_decode(
 #undef SPEC_LAUNCHER
 }
 
+void gdn_replayssm_stage_conv(
+    torch::Tensor& q,      // [1, total_spec_tokens, num_k_heads, head_k_dim]
+    torch::Tensor& k,      // [1, total_spec_tokens, num_k_heads, head_k_dim]
+    torch::Tensor& v,      // [1, total_spec_tokens, num_v_heads, head_v_dim]
+    torch::Tensor& a_out,  // [total_spec_tokens, num_v_heads]
+    torch::Tensor& b_out,  // [total_spec_tokens, num_v_heads]
+    const torch::Tensor& mixed_qkv,  // [num_actual_tokens, conv_dim]
+    const torch::Tensor& a,          // [num_actual_tokens, num_v_heads]
+    const torch::Tensor& b,          // [num_actual_tokens, num_v_heads]
+    torch::Tensor& conv_state,       // [num_slots, conv_dim, state_len]
+    const torch::Tensor& conv_weights,  // [conv_dim, width]
+    const std::optional<torch::Tensor>& conv_bias,  // [conv_dim] or None
+    torch::Tensor& conv_pending,  // [num_slots, max_spec_len, conv_dim]
+    const torch::Tensor& spec_token_indices,  // [total_spec_tokens], int32
+    const torch::Tensor& query_start_loc,     // [num_spec_decodes + 1], int32
+    const torch::Tensor& state_indices,       // [num_spec_decodes], int64
+    const int64_t num_spec_decodes,
+    const int64_t num_actual_tokens,
+    const int64_t max_spec_len,
+    const std::string& activation,
+    const int64_t null_block_id) {
+  if (num_spec_decodes == 0 || spec_token_indices.numel() == 0 ||
+      max_spec_len <= 0) {
+    return;
+  }
+
+  TORCH_CHECK(q.is_contiguous(), "q must be contiguous");
+  TORCH_CHECK(k.is_contiguous(), "k must be contiguous");
+  TORCH_CHECK(v.is_contiguous(), "v must be contiguous");
+  TORCH_CHECK(a_out.is_contiguous(), "a_out must be contiguous");
+  TORCH_CHECK(b_out.is_contiguous(), "b_out must be contiguous");
+  TORCH_CHECK(a.is_contiguous(), "a must be contiguous");
+  TORCH_CHECK(b.is_contiguous(), "b must be contiguous");
+  TORCH_CHECK(conv_weights.is_contiguous(), "conv_weights must be contiguous");
+  TORCH_CHECK(conv_pending.is_contiguous(), "conv_pending must be contiguous");
+  TORCH_CHECK(
+      spec_token_indices.is_contiguous(),
+      "spec_token_indices must be contiguous");
+  TORCH_CHECK(query_start_loc.is_contiguous(),
+              "query_start_loc must be contiguous");
+  TORCH_CHECK(state_indices.is_contiguous(), "state_indices must be contiguous");
+
+  TORCH_CHECK(q.dim() == 4 && q.size(0) == 1);
+  TORCH_CHECK(k.dim() == 4 && k.size(0) == 1);
+  TORCH_CHECK(v.dim() == 4 && v.size(0) == 1);
+  TORCH_CHECK(a_out.dim() == 2);
+  TORCH_CHECK(b_out.dim() == 2);
+  TORCH_CHECK(mixed_qkv.dim() == 2);
+  TORCH_CHECK(a.dim() == 2);
+  TORCH_CHECK(b.dim() == 2);
+  TORCH_CHECK(conv_state.dim() == 3);
+  TORCH_CHECK(conv_weights.dim() == 2);
+  TORCH_CHECK(conv_pending.dim() == 3);
+
+  const int64_t rows = std::min<int64_t>(
+      num_spec_decodes,
+      std::min<int64_t>(query_start_loc.size(0) - 1, state_indices.size(0)));
+  if (rows <= 0) {
+    return;
+  }
+  const int64_t total_spec_tokens = spec_token_indices.numel();
+  const int64_t num_k_heads = q.size(2);
+  const int64_t head_k_dim = q.size(3);
+  const int64_t num_v_heads = v.size(2);
+  const int64_t head_v_dim = v.size(3);
+  const int64_t conv_dim = conv_weights.size(0);
+
+  TORCH_CHECK(k.size(1) == total_spec_tokens);
+  TORCH_CHECK(v.size(1) == total_spec_tokens);
+  TORCH_CHECK(q.size(1) == total_spec_tokens);
+  TORCH_CHECK(k.size(2) == num_k_heads && k.size(3) == head_k_dim);
+  TORCH_CHECK(a_out.size(0) == total_spec_tokens);
+  TORCH_CHECK(b_out.size(0) == total_spec_tokens);
+  TORCH_CHECK(a_out.size(1) == num_v_heads);
+  TORCH_CHECK(b_out.size(1) == num_v_heads);
+  TORCH_CHECK(a.size(0) >= num_actual_tokens);
+  TORCH_CHECK(b.size(0) >= num_actual_tokens);
+  TORCH_CHECK(a.size(1) == num_v_heads);
+  TORCH_CHECK(b.size(1) == num_v_heads);
+  TORCH_CHECK(mixed_qkv.size(0) >= num_actual_tokens);
+  TORCH_CHECK(mixed_qkv.size(1) == conv_dim);
+  TORCH_CHECK(conv_state.size(1) == conv_dim);
+  TORCH_CHECK(conv_state.size(2) >= conv_weights.size(1) - 1);
+  TORCH_CHECK(conv_pending.size(0) == conv_state.size(0));
+  TORCH_CHECK(conv_pending.size(1) >= max_spec_len);
+  TORCH_CHECK(conv_pending.size(2) == conv_dim);
+  TORCH_CHECK(
+      conv_dim == 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim);
+
+  auto dtype = mixed_qkv.dtype();
+  TORCH_CHECK(q.dtype() == dtype);
+  TORCH_CHECK(k.dtype() == dtype);
+  TORCH_CHECK(v.dtype() == dtype);
+  TORCH_CHECK(a_out.dtype() == dtype);
+  TORCH_CHECK(b_out.dtype() == dtype);
+  TORCH_CHECK(a.dtype() == dtype);
+  TORCH_CHECK(b.dtype() == dtype);
+  TORCH_CHECK(conv_state.dtype() == dtype);
+  TORCH_CHECK(conv_weights.dtype() == dtype);
+  TORCH_CHECK(conv_pending.dtype() == dtype);
+  if (conv_bias.has_value()) {
+    TORCH_CHECK(conv_bias->is_contiguous(), "conv_bias must be contiguous");
+    TORCH_CHECK(conv_bias->dtype() == dtype);
+    TORCH_CHECK(conv_bias->numel() == conv_dim);
+  }
+  TORCH_CHECK(spec_token_indices.scalar_type() == at::kInt);
+  TORCH_CHECK(query_start_loc.scalar_type() == at::kInt);
+  TORCH_CHECK(state_indices.scalar_type() == at::kLong);
+
+  gdn::ActMode act_mode;
+  if (activation == "silu") {
+    act_mode = gdn::ActMode::silu;
+  } else if (activation == "swish") {
+    act_mode = gdn::ActMode::swish;
+  } else {
+    TORCH_CHECK(false, "Unsupported GDN activation: ", activation);
+  }
+
+  auto& queue = vllm::xpu::vllmGetQueue();
+#define REPLAY_STAGE_LAUNCHER(scalar_t)                                  \
+  gdn::spec_decode::gdn_replayssm_stage_conv<scalar_t>(                  \
+      queue, q, k, v, a_out, b_out, mixed_qkv, a, b, conv_state,          \
+      conv_weights, conv_bias, conv_pending, spec_token_indices,          \
+      query_start_loc, state_indices, act_mode, static_cast<int>(rows),   \
+      static_cast<int>(num_actual_tokens), static_cast<int>(max_spec_len), \
+      static_cast<int>(null_block_id))
+
+  if (dtype == at::kBFloat16) {
+    using scalar_t = sycl::ext::oneapi::bfloat16;
+    REPLAY_STAGE_LAUNCHER(scalar_t);
+  } else if (dtype == at::kHalf) {
+    using scalar_t = sycl::half;
+    REPLAY_STAGE_LAUNCHER(scalar_t);
+  } else {
+    using scalar_t = float;
+    REPLAY_STAGE_LAUNCHER(scalar_t);
+  }
+#undef REPLAY_STAGE_LAUNCHER
+}
+
 void gdn_replayssm_spec_decode(
     torch::Tensor& out,  // [1, total_spec_tokens, num_v_heads, head_v_dim]
     const torch::Tensor& q,  // [1, total_spec_tokens, num_k_heads, head_k_dim]

@@ -282,6 +282,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       torch::kXPU,
       &gdn_replayssm_spec_decode);
   xpu_ops.def(
+      "gdn_replayssm_stage_conv(Tensor! q, Tensor! k, Tensor! v, Tensor! "
+      "a_out, Tensor! b_out, Tensor mixed_qkv, Tensor a, Tensor b, Tensor! "
+      "conv_state, Tensor conv_weights, Tensor? conv_bias, Tensor! "
+      "conv_pending, Tensor spec_token_indices, Tensor query_start_loc, "
+      "Tensor state_indices, int num_spec_decodes, int num_actual_tokens, "
+      "int max_spec_len, str activation, int null_block_id) -> ()");
+  xpu_ops.impl(
+      "gdn_replayssm_stage_conv",
+      torch::kXPU,
+      &gdn_replayssm_stage_conv);
+  xpu_ops.def(
       "gdn_replayssm_commit_pending(Tensor! conv_state, Tensor! write_pos, "
       "Tensor! cache_base, Tensor! is_flush, Tensor! pending, Tensor "
       "pending_len, Tensor conv_pending, Tensor num_accepted_tokens, Tensor "

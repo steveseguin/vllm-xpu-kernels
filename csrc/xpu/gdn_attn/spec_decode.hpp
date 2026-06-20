@@ -2398,6 +2398,437 @@ struct gated_delta_rule_spec_kernel {
 
 template <
     typename T,
+    int Width>
+struct gdn_replayssm_stage_conv_kernel {
+  static constexpr int group_size = 256;
+  static constexpr int elems_per_item = 4;
+  static constexpr int elems_per_group = group_size * elems_per_item;
+
+  gdn_replayssm_stage_conv_kernel(
+      T* q_out,
+      T* k_out,
+      T* v_out,
+      T* a_out,
+      T* b_out,
+      const T* mixed_qkv,
+      const int64_t mixed_stride_0,
+      const int64_t mixed_stride_1,
+      const T* a_src,
+      const int64_t a_stride_0,
+      const int64_t a_stride_1,
+      const T* b_src,
+      const int64_t b_stride_0,
+      const int64_t b_stride_1,
+      T* conv_state,
+      const int64_t conv_stride_0,
+      const int64_t conv_stride_1,
+      const int64_t conv_stride_2,
+      const T* conv_weights,
+      const int64_t weight_stride_0,
+      const int64_t weight_stride_1,
+      const T* conv_bias,
+      T* conv_pending,
+      const int64_t pending_stride_0,
+      const int64_t pending_stride_1,
+      const int64_t pending_stride_2,
+      const int* spec_token_indices,
+      const int* query_start_loc,
+      const int64_t* state_indices,
+      const ActMode& act_mode,
+      const int rows,
+      const int total_spec_tokens,
+      const int num_actual_tokens,
+      const int max_spec_len,
+      const int num_slots,
+      const int state_len,
+      const int num_k_heads,
+      const int head_k_dim,
+      const int num_v_heads,
+      const int head_v_dim,
+      const int conv_dim,
+      const int null_block_id)
+      : q_out(q_out),
+        k_out(k_out),
+        v_out(v_out),
+        a_out(a_out),
+        b_out(b_out),
+        mixed_qkv(mixed_qkv),
+        mixed_stride_0(mixed_stride_0),
+        mixed_stride_1(mixed_stride_1),
+        a_src(a_src),
+        a_stride_0(a_stride_0),
+        a_stride_1(a_stride_1),
+        b_src(b_src),
+        b_stride_0(b_stride_0),
+        b_stride_1(b_stride_1),
+        conv_state(conv_state),
+        conv_stride_0(conv_stride_0),
+        conv_stride_1(conv_stride_1),
+        conv_stride_2(conv_stride_2),
+        conv_weights(conv_weights),
+        weight_stride_0(weight_stride_0),
+        weight_stride_1(weight_stride_1),
+        conv_bias(conv_bias),
+        conv_pending(conv_pending),
+        pending_stride_0(pending_stride_0),
+        pending_stride_1(pending_stride_1),
+        pending_stride_2(pending_stride_2),
+        spec_token_indices(spec_token_indices),
+        query_start_loc(query_start_loc),
+        state_indices(state_indices),
+        act_mode(act_mode),
+        rows(rows),
+        total_spec_tokens(total_spec_tokens),
+        num_actual_tokens(num_actual_tokens),
+        max_spec_len(max_spec_len),
+        num_slots(num_slots),
+        state_len(state_len),
+        num_k_heads(num_k_heads),
+        head_k_dim(head_k_dim),
+        num_v_heads(num_v_heads),
+        head_v_dim(head_v_dim),
+        conv_dim(conv_dim),
+        null_block_id(null_block_id) {}
+
+  static inline sycl::nd_range<3> get_nd_range(
+      const int rows,
+      const int max_spec_len,
+      const int conv_dim) {
+    const int dim_groups = (conv_dim + elems_per_group - 1) / elems_per_group;
+    sycl::range<3> local(1, 1, group_size);
+    sycl::range<3> global(rows, max_spec_len, dim_groups);
+    return sycl::nd_range<3>(global * local, local);
+  }
+
+  static inline void act_swish(float& x, float beta = 1.0f) {
+    x = x / (1.0f + sycl::exp(-x * beta));
+  }
+  static inline void act_silu(float& x) { act_swish(x, 1.0f); }
+
+  inline bool valid_source_token(const int token) const {
+    return token >= 0 && token < num_actual_tokens;
+  }
+
+  inline T load_raw(const int source_token, const int dim) const {
+    if (!valid_source_token(source_token) || dim < 0 || dim >= conv_dim) {
+      return T(0);
+    }
+    return mixed_qkv[static_cast<int64_t>(source_token) * mixed_stride_0 +
+                     static_cast<int64_t>(dim) * mixed_stride_1];
+  }
+
+  inline T load_sequence_value(
+      const int slot,
+      const bool valid_slot,
+      const int seq_start,
+      const int seq_len,
+      const int spec_pos,
+      const int dim,
+      const int rel_pos) const {
+    if (rel_pos < 0) {
+      const int state_pos = state_len + rel_pos;
+      if (!valid_slot || state_pos < 0 || state_pos >= state_len) {
+        return T(0);
+      }
+      return conv_state[static_cast<int64_t>(slot) * conv_stride_0 +
+                        static_cast<int64_t>(dim) * conv_stride_1 +
+                        static_cast<int64_t>(state_pos) * conv_stride_2];
+    }
+    if (rel_pos >= seq_len) {
+      return T(0);
+    }
+    const int compact_token = seq_start + rel_pos;
+    if (compact_token < 0 || compact_token >= total_spec_tokens) {
+      return T(0);
+    }
+    return load_raw(spec_token_indices[compact_token], dim);
+  }
+
+  inline void store_pending(
+      const bool valid_slot,
+      const int slot,
+      const int spec_pos,
+      const int dim,
+      const T value) const {
+    if (!valid_slot || spec_pos < 0 || spec_pos >= max_spec_len ||
+        dim < 0 || dim >= conv_dim) {
+      return;
+    }
+    conv_pending[static_cast<int64_t>(slot) * pending_stride_0 +
+                 static_cast<int64_t>(spec_pos) * pending_stride_1 +
+                 static_cast<int64_t>(dim) * pending_stride_2] = value;
+  }
+
+  [[sycl::reqd_sub_group_size(32)]] void
+  operator()(sycl::nd_item<3> item) const {
+    const int row = item.get_group(0);
+    const int spec_pos = item.get_group(1);
+    const int dim_base =
+        item.get_group(2) * elems_per_group +
+        item.get_local_linear_id() * elems_per_item;
+
+    if (row >= rows || spec_pos >= max_spec_len || dim_base >= conv_dim) {
+      return;
+    }
+
+    const int seq_start = query_start_loc[row];
+    const int seq_end = query_start_loc[row + 1];
+    const int seq_len = seq_end > seq_start ? seq_end - seq_start : 0;
+    const bool valid_token_pos = spec_pos < seq_len;
+    const int compact_token = seq_start + spec_pos;
+    const int source_token =
+        valid_token_pos && compact_token < total_spec_tokens
+            ? spec_token_indices[compact_token]
+            : -1;
+    const bool valid_source = valid_source_token(source_token);
+
+    const int64_t slot64 = state_indices[row];
+    const int slot = static_cast<int>(slot64);
+    const bool valid_slot =
+        slot64 > static_cast<int64_t>(null_block_id) && slot >= 0 &&
+        slot < num_slots;
+
+#pragma unroll
+    for (int e = 0; e < elems_per_item; ++e) {
+      const int dim = dim_base + e;
+      if (dim >= conv_dim) {
+        continue;
+      }
+
+      const T raw = valid_source ? load_raw(source_token, dim) : T(0);
+      store_pending(valid_slot, slot, spec_pos, dim, raw);
+
+      if (valid_token_pos && dim < num_v_heads &&
+          compact_token < total_spec_tokens) {
+        const T a_value =
+            valid_source
+                ? a_src[static_cast<int64_t>(source_token) * a_stride_0 +
+                        static_cast<int64_t>(dim) * a_stride_1]
+                : T(0);
+        const T b_value =
+            valid_source
+                ? b_src[static_cast<int64_t>(source_token) * b_stride_0 +
+                        static_cast<int64_t>(dim) * b_stride_1]
+                : T(0);
+        a_out[static_cast<int64_t>(compact_token) * num_v_heads + dim] =
+            a_value;
+        b_out[static_cast<int64_t>(compact_token) * num_v_heads + dim] =
+            b_value;
+      }
+
+      if (!valid_token_pos || compact_token >= total_spec_tokens) {
+        continue;
+      }
+
+      float res =
+          conv_bias == nullptr ? 0.0f : static_cast<float>(conv_bias[dim]);
+#pragma unroll
+      for (int i = 0; i < Width; ++i) {
+        const int rel_pos = spec_pos - (Width - 1 - i);
+        const T x = load_sequence_value(
+            slot, valid_slot, seq_start, seq_len, spec_pos, dim, rel_pos);
+        const T w = conv_weights[static_cast<int64_t>(dim) * weight_stride_0 +
+                                 static_cast<int64_t>(i) * weight_stride_1];
+        res += static_cast<float>(x) * static_cast<float>(w);
+      }
+
+      if (act_mode == ActMode::silu) {
+        act_silu(res);
+      } else if (act_mode == ActMode::swish) {
+        act_swish(res);
+      }
+
+      const int q_total = num_k_heads * head_k_dim;
+      const int k_total = q_total;
+      const int v_total = num_v_heads * head_v_dim;
+      if (dim < q_total) {
+        q_out[static_cast<int64_t>(compact_token) * q_total + dim] =
+            static_cast<T>(res);
+      } else if (dim < q_total + k_total) {
+        k_out[static_cast<int64_t>(compact_token) * k_total +
+              (dim - q_total)] = static_cast<T>(res);
+      } else if (dim < q_total + k_total + v_total) {
+        v_out[static_cast<int64_t>(compact_token) * v_total +
+              (dim - q_total - k_total)] = static_cast<T>(res);
+      }
+    }
+  }
+
+ private:
+  T* q_out;
+  T* k_out;
+  T* v_out;
+  T* a_out;
+  T* b_out;
+  const T* mixed_qkv;
+  const int64_t mixed_stride_0;
+  const int64_t mixed_stride_1;
+  const T* a_src;
+  const int64_t a_stride_0;
+  const int64_t a_stride_1;
+  const T* b_src;
+  const int64_t b_stride_0;
+  const int64_t b_stride_1;
+  T* conv_state;
+  const int64_t conv_stride_0;
+  const int64_t conv_stride_1;
+  const int64_t conv_stride_2;
+  const T* conv_weights;
+  const int64_t weight_stride_0;
+  const int64_t weight_stride_1;
+  const T* conv_bias;
+  T* conv_pending;
+  const int64_t pending_stride_0;
+  const int64_t pending_stride_1;
+  const int64_t pending_stride_2;
+  const int* spec_token_indices;
+  const int* query_start_loc;
+  const int64_t* state_indices;
+  const ActMode act_mode;
+  const int rows;
+  const int total_spec_tokens;
+  const int num_actual_tokens;
+  const int max_spec_len;
+  const int num_slots;
+  const int state_len;
+  const int num_k_heads;
+  const int head_k_dim;
+  const int num_v_heads;
+  const int head_v_dim;
+  const int conv_dim;
+  const int null_block_id;
+};
+
+template <typename T, int Width>
+void gdn_replayssm_stage_conv_launcher(
+    sycl::queue& queue,
+    torch::Tensor& q,
+    torch::Tensor& k,
+    torch::Tensor& v,
+    torch::Tensor& a_out,
+    torch::Tensor& b_out,
+    const torch::Tensor& mixed_qkv,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    torch::Tensor& conv_state,
+    const torch::Tensor& conv_weights,
+    const std::optional<torch::Tensor>& conv_bias,
+    torch::Tensor& conv_pending,
+    const torch::Tensor& spec_token_indices,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& state_indices,
+    const ActMode& act_mode,
+    const int rows,
+    const int num_actual_tokens,
+    const int max_spec_len,
+    const int null_block_id) {
+  using KERNEL = gdn_replayssm_stage_conv_kernel<T, Width>;
+  auto range =
+      KERNEL::get_nd_range(rows, max_spec_len, conv_weights.size(0));
+  queue.submit([&](sycl::handler& cgh) {
+    KERNEL task(
+        reinterpret_cast<T*>(q.data_ptr()),
+        reinterpret_cast<T*>(k.data_ptr()),
+        reinterpret_cast<T*>(v.data_ptr()),
+        reinterpret_cast<T*>(a_out.data_ptr()),
+        reinterpret_cast<T*>(b_out.data_ptr()),
+        reinterpret_cast<const T*>(mixed_qkv.data_ptr()),
+        mixed_qkv.stride(0),
+        mixed_qkv.stride(1),
+        reinterpret_cast<const T*>(a.data_ptr()),
+        a.stride(0),
+        a.stride(1),
+        reinterpret_cast<const T*>(b.data_ptr()),
+        b.stride(0),
+        b.stride(1),
+        reinterpret_cast<T*>(conv_state.data_ptr()),
+        conv_state.stride(0),
+        conv_state.stride(1),
+        conv_state.stride(2),
+        reinterpret_cast<const T*>(conv_weights.data_ptr()),
+        conv_weights.stride(0),
+        conv_weights.stride(1),
+        conv_bias.has_value() ? reinterpret_cast<const T*>(conv_bias->data_ptr())
+                              : nullptr,
+        reinterpret_cast<T*>(conv_pending.data_ptr()),
+        conv_pending.stride(0),
+        conv_pending.stride(1),
+        conv_pending.stride(2),
+        reinterpret_cast<const int*>(spec_token_indices.data_ptr()),
+        reinterpret_cast<const int*>(query_start_loc.data_ptr()),
+        reinterpret_cast<const int64_t*>(state_indices.data_ptr()),
+        act_mode,
+        rows,
+        spec_token_indices.numel(),
+        num_actual_tokens,
+        max_spec_len,
+        conv_state.size(0),
+        conv_state.size(2),
+        q.size(2),
+        q.size(3),
+        v.size(2),
+        v.size(3),
+        conv_weights.size(0),
+        null_block_id);
+    cgh.parallel_for(range, task);
+  });
+}
+
+template <typename T>
+void gdn_replayssm_stage_conv(
+    sycl::queue& queue,
+    torch::Tensor& q,
+    torch::Tensor& k,
+    torch::Tensor& v,
+    torch::Tensor& a_out,
+    torch::Tensor& b_out,
+    const torch::Tensor& mixed_qkv,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    torch::Tensor& conv_state,
+    const torch::Tensor& conv_weights,
+    const std::optional<torch::Tensor>& conv_bias,
+    torch::Tensor& conv_pending,
+    const torch::Tensor& spec_token_indices,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& state_indices,
+    const ActMode& act_mode,
+    const int rows,
+    const int num_actual_tokens,
+    const int max_spec_len,
+    const int null_block_id) {
+#define REPLAY_STAGE_WIDTH_CASE(width_value)                              \
+  gdn_replayssm_stage_conv_launcher<T, width_value>(                      \
+      queue, q, k, v, a_out, b_out, mixed_qkv, a, b, conv_state,          \
+      conv_weights, conv_bias, conv_pending, spec_token_indices,          \
+      query_start_loc, state_indices, act_mode, rows, num_actual_tokens,  \
+      max_spec_len, null_block_id)
+
+  switch (conv_weights.size(1)) {
+    case 1:
+      REPLAY_STAGE_WIDTH_CASE(1);
+      break;
+    case 2:
+      REPLAY_STAGE_WIDTH_CASE(2);
+      break;
+    case 3:
+      REPLAY_STAGE_WIDTH_CASE(3);
+      break;
+    case 4:
+      REPLAY_STAGE_WIDTH_CASE(4);
+      break;
+    case 5:
+      REPLAY_STAGE_WIDTH_CASE(5);
+      break;
+    default:
+      TORCH_CHECK(false, "Unsupported ReplaySSM conv width: ",
+                  conv_weights.size(1));
+  }
+#undef REPLAY_STAGE_WIDTH_CASE
+}
+
+template <
+    typename T,
     typename StateT,
     int k_bucket_size,
     int Width,

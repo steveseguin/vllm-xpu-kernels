@@ -347,6 +347,28 @@ void gdn_replayssm_spec_decode(
     const bool use_qk_l2norm_in_kernel,
     const int64_t null_block_id);
 
+void gdn_replayssm_stage_conv(
+    torch::Tensor& q,
+    torch::Tensor& k,
+    torch::Tensor& v,
+    torch::Tensor& a_out,
+    torch::Tensor& b_out,
+    const torch::Tensor& mixed_qkv,
+    const torch::Tensor& a,
+    const torch::Tensor& b,
+    torch::Tensor& conv_state,
+    const torch::Tensor& conv_weights,
+    const std::optional<torch::Tensor>& conv_bias,
+    torch::Tensor& conv_pending,
+    const torch::Tensor& spec_token_indices,
+    const torch::Tensor& query_start_loc,
+    const torch::Tensor& state_indices,
+    const int64_t num_spec_decodes,
+    const int64_t num_actual_tokens,
+    const int64_t max_spec_len,
+    const std::string& activation,
+    const int64_t null_block_id);
+
 void gdn_replayssm_commit_pending(
     torch::Tensor& conv_state,
     torch::Tensor& write_pos,
