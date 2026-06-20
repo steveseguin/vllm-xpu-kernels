@@ -205,3 +205,7 @@ shellcheck*/
 
 # benchmark kernel config
 configs
+
+# root password - never commit
+SUDOPASSWORD.txt
+*.password.txt
