@@ -429,14 +429,16 @@ class MergeExpertPrefixSumKernel {
       int* permuted_token_selected_experts,
       int* permuted_row_to_unpermuted_row,
       int* unpermuted_row_to_permuted_row,
-      int num_tokens)
+      int num_tokens,
+      int num_experts_per_token)
       : blocked_expert_counts(blocked_expert_counts),
         blocked_expert_counts_cumsum(blocked_expert_counts_cumsum),
         blocked_row_to_unpermuted_row(blocked_row_to_unpermuted_row),
         permuted_token_selected_experts(permuted_token_selected_experts),
         permuted_row_to_unpermuted_row(permuted_row_to_unpermuted_row),
         unpermuted_row_to_permuted_row(unpermuted_row_to_permuted_row),
-        num_tokens(num_tokens) {}
+        num_tokens(num_tokens),
+        num_experts_per_token(num_experts_per_token) {}
 
   void operator()
       [[sycl::reqd_sub_group_size(32)]] (const sycl::nd_item<3>& item) const {
@@ -454,10 +456,13 @@ class MergeExpertPrefixSumKernel {
       int const unpermuted_row = blocked_row_to_unpermuted_row
           [target_expert_id * num_tokens + token_id];
       int const permuted_row = offset + item.get_local_id(2);
+      int const source_k_rank = unpermuted_row / num_tokens;
+      int const source_row = unpermuted_row % num_tokens;
 
       permuted_row_to_unpermuted_row[permuted_row] = unpermuted_row;
       permuted_token_selected_experts[permuted_row] = target_expert_id;
-      unpermuted_row_to_permuted_row[unpermuted_row] = permuted_row;
+      unpermuted_row_to_permuted_row
+          [source_row * num_experts_per_token + source_k_rank] = permuted_row;
     }
   }
 
@@ -469,6 +474,7 @@ class MergeExpertPrefixSumKernel {
   int* permuted_row_to_unpermuted_row;
   int* unpermuted_row_to_permuted_row;
   const int num_tokens;
+  const int num_experts_per_token;
 };
 
 void mergeExpertPrefixSum(
@@ -479,6 +485,7 @@ void mergeExpertPrefixSum(
     int* permuted_row_to_unpermuted_row,
     int* unpermuted_row_to_permuted_row,
     int64_t const num_tokens,
+    int64_t const num_experts_per_token,
     int64_t const num_experts_per_node,
     int64_t const num_tokens_per_block,
     int64_t const num_blocks_per_seq,
@@ -495,7 +502,8 @@ void mergeExpertPrefixSum(
             permuted_token_selected_experts,
             permuted_row_to_unpermuted_row,
             unpermuted_row_to_permuted_row,
-            num_tokens));
+            num_tokens,
+            num_experts_per_token));
   });
 }
 
@@ -546,6 +554,7 @@ void threeStepBuildExpertMapsSortFirstToken(
       permuted_row_to_unpermuted_row,
       unpermuted_row_to_permuted_row,
       num_tokens,
+      num_experts_per_token,
       num_experts_per_node,
       num_tokens_per_block,
       num_blocks_per_seq,

@@ -42,6 +42,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "ScalarType? out_dtype, Tensor? bias) -> Tensor");
   xpu_ops.impl("int8_gemm_w8a8", torch::kXPU, &int8_gemm_w8a8);
 
+  xpu_ops.def(
+      "int8_gemm_w8a8_out(Tensor A, Tensor A_scale, Tensor B, Tensor B_scale, "
+      "Tensor! output, Tensor? bias) -> Tensor");
+  xpu_ops.impl("int8_gemm_w8a8_out", torch::kXPU, &int8_gemm_w8a8_out);
+
   xpu_ops.def("per_token_quant_int8_xpu(Tensor x) -> (Tensor, Tensor)");
   xpu_ops.impl("per_token_quant_int8_xpu", torch::kXPU, &per_token_quant_int8_xpu);
 
@@ -114,6 +119,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       &cutlass_grouped_gemm_w8a8_int8_active_offsets_interface);
 
   xpu_ops.def(
+      "cutlass_grouped_gemm_w8a8_int8_topk8_gemm1_interface(Tensor ptr_A, "
+      "Tensor ptr_A_scales, Tensor ptr_B, Tensor ptr_B_scales, Tensor? "
+      "ptr_bias, Tensor ptr_D, Tensor topk_ids, Tensor "
+      "unpermuted_row_to_permuted_row, int N, int K, int num_experts) -> "
+      "Tensor");
+  xpu_ops.impl(
+      "cutlass_grouped_gemm_w8a8_int8_topk8_gemm1_interface",
+      torch::kXPU,
+      &cutlass_grouped_gemm_w8a8_int8_topk8_gemm1_interface);
+
+  xpu_ops.def(
       "qwen36_moe_onednn_sidecar_probe(Tensor hidden_states, Tensor "
       "topk_weights, Tensor topk_ids, Tensor w13, Tensor w13_scales, Tensor "
       "w2, Tensor w2_scales, Tensor output, Tensor remapped_hidden_states, "
@@ -136,6 +152,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       &qwen36_rows_per_expert_offsets_int64_out);
 
   xpu_ops.def(
+      "qwen36_topk_ids_to_active_expert_ids_int32_out(Tensor topk_ids, "
+      "Tensor! active_expert_ids, int topk) -> Tensor");
+  xpu_ops.impl(
+      "qwen36_topk_ids_to_active_expert_ids_int32_out",
+      torch::kXPU,
+      &qwen36_topk_ids_to_active_expert_ids_int32_out);
+
+  xpu_ops.def(
       "qwen36_moe_w8a8_middle_layerlet(Tensor gemm1_a, Tensor "
       "gemm1_a_scales, Tensor w13, Tensor w13_scales, Tensor? w13_bias, "
       "Tensor gemm1_output, Tensor gemm2_a, Tensor gemm2_a_scales, Tensor "
@@ -146,6 +170,30 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       "qwen36_moe_w8a8_middle_layerlet",
       torch::kXPU,
       &qwen36_moe_w8a8_middle_layerlet);
+  xpu_ops.def(
+      "qwen36_moe_w8a8_full_layerlet(Tensor hidden_states, Tensor topk_ids, "
+      "Tensor topk_weights, Tensor workspace, Tensor remapped_hidden_states, "
+      "Tensor unpermuted_row_to_permuted_row, Tensor "
+      "expert_first_token_offset, Tensor gemm1_a, Tensor gemm1_a_scales, "
+      "Tensor w13, Tensor w13_scales, Tensor? w13_bias, Tensor gemm1_output, "
+      "Tensor gemm2_a, Tensor gemm2_a_scales, Tensor w2, Tensor w2_scales, "
+      "Tensor? w2_bias, Tensor gemm2_output, Tensor output, int hidden_size, "
+      "int inter_size, int num_experts) -> Tensor");
+  xpu_ops.impl(
+      "qwen36_moe_w8a8_full_layerlet",
+      torch::kXPU,
+      &qwen36_moe_w8a8_full_layerlet);
+
+  xpu_ops.def(
+      "qwen36_shared_expert_w8a8_out(Tensor hidden_states, Tensor! hidden_q, "
+      "Tensor! hidden_scales, Tensor gate_up_w, Tensor gate_up_w_scales, "
+      "Tensor! gate_up_out, Tensor! act_q, Tensor! act_scales, Tensor down_w, "
+      "Tensor down_w_scales, Tensor! down_out, Tensor expert_gate_w, "
+      "Tensor! output) -> Tensor");
+  xpu_ops.impl(
+      "qwen36_shared_expert_w8a8_out",
+      torch::kXPU,
+      &qwen36_shared_expert_w8a8_out);
 #endif
 
   xpu_ops.def(

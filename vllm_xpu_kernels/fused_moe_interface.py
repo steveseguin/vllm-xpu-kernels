@@ -27,6 +27,7 @@ W8A8_OFFSETS_PREFIX_OP_ENV = "VLLM_XPU_W8A8_OFFSETS_PREFIX_OP"
 INT8_FUSED_PROLOGUE_OFFSET_ENV = "VLLM_XPU_INT8_MOE_FUSED_PROLOGUE_OFFSET"
 INT8_FUSED_PROLOGUE_OFFSET_ALLOW_CAPTURE_ENV = (
     "VLLM_XPU_INT8_MOE_FUSED_PROLOGUE_OFFSET_ALLOW_CAPTURE")
+INT8_ACTIVE_OFFSET_GEMM_ENV = "VLLM_XPU_INT8_MOE_ACTIVE_OFFSET_GEMM"
 INT8_FUSED_PROLOGUE_OFFSET_SKIP_LAYERS_ENV = (
     "VLLM_XPU_INT8_MOE_FUSED_PROLOGUE_OFFSET_SKIP_LAYERS")
 INT8_FUSED_PROLOGUE_OFFSET_LAYER_REGEX_ENV = (
@@ -62,6 +63,7 @@ ONEDNN_SIDECAR_NO_WAIT_ENV = "VLLM_XPU_MOE_ONEDNN_SIDECAR_NO_WAIT"
 ONEDNN_SIDECAR_ALLOW_GRAPH_CAPTURE_ENV = (
     "VLLM_XPU_MOE_ONEDNN_SIDECAR_ALLOW_GRAPH_CAPTURE")
 W8A8_MIDDLE_LAYERLET_ENV = "VLLM_XPU_MOE_W8A8_MIDDLE_LAYERLET"
+W8A8_FULL_LAYERLET_ENV = "VLLM_XPU_MOE_W8A8_FULL_LAYERLET"
 
 _live_abi_lock = threading.Lock()
 _live_abi_writes = 0
@@ -895,11 +897,28 @@ def _should_use_int8_fused_prologue_offset(diagnostic_context=None):
                         "cutlass_grouped_gemm_w8a8_int8_offsets_interface"))
 
 
+def _should_use_int8_active_offset_gemm():
+    return (_is_env_enabled(INT8_ACTIVE_OFFSET_GEMM_ENV)
+            and FUSEDMOE_AVAILABLE
+            and hasattr(
+                torch.ops._xpu_C,
+                "cutlass_grouped_gemm_w8a8_int8_active_offsets_interface")
+            and hasattr(
+                torch.ops._xpu_C,
+                "qwen36_topk_ids_to_active_expert_ids_int32_out"))
+
+
 def _should_use_w8a8_middle_layerlet():
     return (_is_env_enabled(W8A8_MIDDLE_LAYERLET_ENV)
             and FUSEDMOE_AVAILABLE
             and hasattr(torch.ops._xpu_C,
                         "qwen36_moe_w8a8_middle_layerlet"))
+
+
+def _should_use_w8a8_full_layerlet():
+    return (_is_env_enabled(W8A8_FULL_LAYERLET_ENV)
+            and FUSEDMOE_AVAILABLE
+            and hasattr(torch.ops._xpu_C, "qwen36_moe_w8a8_full_layerlet"))
 
 
 def _maybe_log_sidecar_probe(record):
@@ -1241,6 +1260,21 @@ if FUSEDMOE_AVAILABLE:
 
     try:
 
+        @torch.library.register_fake("_xpu_C::qwen36_moe_w8a8_full_layerlet")
+        def _fake_qwen36_moe_w8a8_full_layerlet(
+                hidden_states, topk_ids, topk_weights, workspace,
+                remapped_hidden_states, unpermuted_row_to_permuted_row,
+                expert_first_token_offset, gemm1_a, gemm1_a_scales, w13,
+                w13_scales, w13_bias, gemm1_output, gemm2_a,
+                gemm2_a_scales, w2, w2_scales, w2_bias, gemm2_output, output,
+                hidden_size, inter_size, num_experts):
+            return output
+
+    except RuntimeError:
+        pass
+
+    try:
+
         @torch.library.register_fake("_xpu_C::silu_and_mul_quant_int8_xpu")
         def _fake_silu_and_mul_quant_int8_xpu(x):
             q_shape = (*x.shape[:-1], x.shape[-1] // 2)
@@ -1351,6 +1385,57 @@ def _w8a8_middle_layerlet_out(*,
         gemm1_k,
         gemm2_n,
         gemm2_k,
+        num_experts,
+    )
+
+
+def _w8a8_full_layerlet_out(*,
+                            hidden_states,
+                            topk_ids,
+                            topk_weights,
+                            workspace,
+                            remapped_hidden_states,
+                            unpermuted_row_to_permuted_row,
+                            expert_first_token_offset,
+                            gemm1_a,
+                            gemm1_a_scales,
+                            w13,
+                            w13_scales,
+                            w13_bias,
+                            gemm1_output,
+                            gemm2_a,
+                            gemm2_a_scales,
+                            w2,
+                            w2_scales,
+                            w2_bias,
+                            gemm2_output,
+                            output,
+                            hidden_size,
+                            inter_size,
+                            num_experts):
+    return torch.ops._xpu_C.qwen36_moe_w8a8_full_layerlet(
+        hidden_states,
+        topk_ids,
+        topk_weights,
+        workspace,
+        remapped_hidden_states,
+        unpermuted_row_to_permuted_row,
+        expert_first_token_offset,
+        gemm1_a,
+        gemm1_a_scales,
+        w13,
+        w13_scales,
+        w13_bias,
+        gemm1_output,
+        gemm2_a,
+        gemm2_a_scales,
+        w2,
+        w2_scales,
+        w2_bias,
+        gemm2_output,
+        output,
+        hidden_size,
+        inter_size,
         num_experts,
     )
 
@@ -2039,6 +2124,11 @@ def xpu_fused_moe(hidden_states,
         and int8_scratch.get("prologue_workspace") is not None
         and int8_scratch.get("w8a8_offsets") is not None
         and _should_use_int8_fused_prologue_offset(diagnostic_context))
+    use_int8_active_offset_gemm = (
+        use_int8_fused_prologue_offset
+        and _should_use_int8_active_offset_gemm()
+        and int8_scratch.get("active_expert_ids") is not None
+        and int8_scratch["active_expert_ids"].numel() >= n_experts_per_token)
 
     if int8_scratch is None:
         remapped_hidden_states = torch.empty(
@@ -2057,6 +2147,49 @@ def xpu_fused_moe(hidden_states,
         rows_per_expert = int8_scratch["rows_per_expert"]
         unpermuted_row_to_permuted_row = int8_scratch[
             "unpermuted_row_to_permuted_row"]
+
+    use_w8a8_full_layerlet = (
+        is_int8 and activation == "silu" and num_rows == 1
+        and expert_map is None and ep_size == 1 and int8_scratch is not None
+        and int8_scratch.get("prologue_workspace") is not None
+        and int8_scratch.get("w8a8_offsets") is not None
+        and int8_scratch.get("gemm1_a") is not None
+        and int8_scratch.get("gemm1_a_scales") is not None
+        and int8_scratch.get("gemm2_a") is not None
+        and int8_scratch.get("gemm2_a_scales") is not None
+        and int8_scratch.get("gemm2_output") is not None
+        and _should_use_int8_fused_prologue_offset(diagnostic_context)
+        and _should_use_w8a8_full_layerlet())
+    if use_w8a8_full_layerlet:
+        with timed_region("xpu_moe.w8a8_full_layerlet"):
+            _w8a8_full_layerlet_out(
+                hidden_states=hidden_states,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                workspace=int8_scratch["prologue_workspace"],
+                remapped_hidden_states=remapped_hidden_states,
+                unpermuted_row_to_permuted_row=unpermuted_row_to_permuted_row,
+                expert_first_token_offset=int8_scratch["w8a8_offsets"],
+                gemm1_a=int8_scratch["gemm1_a"],
+                gemm1_a_scales=int8_scratch["gemm1_a_scales"],
+                w13=w13,
+                w13_scales=_normalize_int8_weight_scales(
+                    gemm1_scales, 2 * inter_size),
+                w13_bias=w13_bias,
+                gemm1_output=gemm1_output,
+                gemm2_a=int8_scratch["gemm2_a"],
+                gemm2_a_scales=int8_scratch["gemm2_a_scales"],
+                w2=w2,
+                w2_scales=_normalize_int8_weight_scales(
+                    gemm2_scales, hidden_size),
+                w2_bias=w2_bias,
+                gemm2_output=int8_scratch["gemm2_output"],
+                output=output,
+                hidden_size=hidden_size,
+                inter_size=inter_size,
+                num_experts=num_experts,
+            )
+        return output
 
     if use_int8_fused_prologue_offset:
         with timed_region("xpu_moe.fused_prologue_offset"):
@@ -2088,8 +2221,18 @@ def xpu_fused_moe(hidden_states,
                 local_experts_num=local_experts_num)
 
     w8a8_grouped_gemm_offsets = None
+    w8a8_active_expert_ids = None
+    w8a8_num_active_experts = 0
     if use_int8_fused_prologue_offset:
         w8a8_grouped_gemm_offsets = int8_scratch["w8a8_offsets"]
+        if use_int8_active_offset_gemm:
+            w8a8_active_expert_ids = int8_scratch["active_expert_ids"]
+            w8a8_num_active_experts = int(n_experts_per_token)
+            with timed_region("xpu_moe.active_expert_ids"):
+                torch.ops._xpu_C.qwen36_topk_ids_to_active_expert_ids_int32_out(
+                    topk_ids,
+                    w8a8_active_expert_ids,
+                    w8a8_num_active_experts)
         if _live_abi_path() is not None:
             rows_per_expert.copy_(
                 (w8a8_grouped_gemm_offsets[1:1 + num_experts] -
@@ -2286,7 +2429,21 @@ def xpu_fused_moe(hidden_states,
                 w8a8_middle_layerlet_replaced = True
         if not gemm1_replaced_with_sidecar and not w8a8_middle_layerlet_replaced:
             with timed_region("xpu_moe.gemm1_w8a8"):
-                if w8a8_grouped_gemm_offsets is not None:
+                if w8a8_active_expert_ids is not None:
+                    torch.ops._xpu_C.cutlass_grouped_gemm_w8a8_int8_active_offsets_interface(
+                        ptr_A=remapped_hidden_states,
+                        ptr_A_scales=gemm1_a_scales,
+                        ptr_B=input_B,
+                        ptr_B_scales=gemm1_scales,
+                        ptr_bias=w13_bias,
+                        ptr_D=gemm1_output,
+                        expert_first_token_offset=w8a8_grouped_gemm_offsets,
+                        active_expert_ids=w8a8_active_expert_ids,
+                        N=2 * inter_size,
+                        K=hidden_size,
+                        num_experts=num_experts,
+                        num_active_experts=w8a8_num_active_experts)
+                elif w8a8_grouped_gemm_offsets is not None:
                     torch.ops._xpu_C.cutlass_grouped_gemm_w8a8_int8_offsets_interface(
                         ptr_A=remapped_hidden_states,
                         ptr_A_scales=gemm1_a_scales,
@@ -2499,7 +2656,21 @@ def xpu_fused_moe(hidden_states,
                         ) is not None)
         if not gemm2_replaced_with_sidecar and not w8a8_middle_layerlet_replaced:
             with timed_region("xpu_moe.gemm2_w8a8"):
-                if w8a8_grouped_gemm_offsets is not None:
+                if w8a8_active_expert_ids is not None:
+                    torch.ops._xpu_C.cutlass_grouped_gemm_w8a8_int8_active_offsets_interface(
+                        ptr_A=input_A,
+                        ptr_A_scales=gemm2_a_scales,
+                        ptr_B=input_B,
+                        ptr_B_scales=gemm2_scales,
+                        ptr_bias=w2_bias,
+                        ptr_D=gemm2_output,
+                        expert_first_token_offset=w8a8_grouped_gemm_offsets,
+                        active_expert_ids=w8a8_active_expert_ids,
+                        N=hidden_size,
+                        K=inter_size * inter_size_scale,
+                        num_experts=num_experts,
+                        num_active_experts=w8a8_num_active_experts)
+                elif w8a8_grouped_gemm_offsets is not None:
                     torch.ops._xpu_C.cutlass_grouped_gemm_w8a8_int8_offsets_interface(
                         ptr_A=input_A,
                         ptr_A_scales=gemm2_a_scales,

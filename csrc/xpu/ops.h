@@ -60,6 +60,14 @@ torch::Tensor int8_gemm_w8a8(
     std::optional<c10::ScalarType> out_dtype,
     const std::optional<torch::Tensor>& bias);
 
+torch::Tensor int8_gemm_w8a8_out(
+    const torch::Tensor& A,
+    const torch::Tensor& A_scale,
+    const torch::Tensor& B,
+    const torch::Tensor& B_scale,
+    torch::Tensor& output,
+    const std::optional<torch::Tensor>& bias);
+
 std::tuple<torch::Tensor, torch::Tensor> per_token_quant_int8_xpu(
     const torch::Tensor& x);
 
@@ -156,6 +164,11 @@ torch::Tensor qwen36_rows_per_expert_offsets_int64_out(
     torch::Tensor rows_per_expert,
     torch::Tensor offsets);
 
+torch::Tensor qwen36_topk_ids_to_active_expert_ids_int32_out(
+    torch::Tensor topk_ids,
+    torch::Tensor active_expert_ids,
+    int64_t topk);
+
 torch::Tensor qwen36_moe_w8a8_middle_layerlet(
     torch::Tensor gemm1_a,
     torch::Tensor gemm1_a_scales,
@@ -175,6 +188,46 @@ torch::Tensor qwen36_moe_w8a8_middle_layerlet(
     int64_t gemm2_n,
     int64_t gemm2_k,
     int64_t num_experts);
+
+torch::Tensor qwen36_moe_w8a8_full_layerlet(
+    torch::Tensor hidden_states,
+    torch::Tensor topk_ids,
+    torch::Tensor topk_weights,
+    torch::Tensor workspace,
+    torch::Tensor remapped_hidden_states,
+    torch::Tensor unpermuted_row_to_permuted_row,
+    torch::Tensor expert_first_token_offset,
+    torch::Tensor gemm1_a,
+    torch::Tensor gemm1_a_scales,
+    torch::Tensor w13,
+    torch::Tensor w13_scales,
+    const c10::optional<at::Tensor>& w13_bias,
+    torch::Tensor gemm1_output,
+    torch::Tensor gemm2_a,
+    torch::Tensor gemm2_a_scales,
+    torch::Tensor w2,
+    torch::Tensor w2_scales,
+    const c10::optional<at::Tensor>& w2_bias,
+    torch::Tensor gemm2_output,
+    torch::Tensor output,
+    int64_t hidden_size,
+    int64_t inter_size,
+    int64_t num_experts);
+
+torch::Tensor qwen36_shared_expert_w8a8_out(
+    const torch::Tensor& hidden_states,
+    torch::Tensor& hidden_q,
+    torch::Tensor& hidden_scales,
+    const torch::Tensor& gate_up_w,
+    const torch::Tensor& gate_up_w_scales,
+    torch::Tensor& gate_up_out,
+    torch::Tensor& act_q,
+    torch::Tensor& act_scales,
+    const torch::Tensor& down_w,
+    const torch::Tensor& down_w_scales,
+    torch::Tensor& down_out,
+    const torch::Tensor& expert_gate_w,
+    torch::Tensor& output);
 #endif
 
 std::tuple<at::Tensor, at::Tensor> deepseek_scaling_rope(
