@@ -323,6 +323,30 @@ void gdn_attention_indexed_decode(
     const int64_t tp_size,
     const bool reorder_input);
 
+void gdn_attention_tree_indexed_decode(
+    torch::Tensor& core_attn_out,
+    torch::Tensor& z,
+    const torch::Tensor& projected_states_qkvz,
+    const torch::Tensor& projected_states_ba,
+    const int64_t num_k_heads,
+    const int64_t num_v_heads,
+    const int64_t head_k_dim,
+    const int64_t head_v_dim,
+    torch::Tensor& conv_state,
+    torch::Tensor& ssm_state,
+    const torch::Tensor& conv_weights,
+    const std::optional<torch::Tensor>& conv_bias,
+    const std::string& activation,
+    const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias,
+    const torch::Tensor& token_indices,
+    const torch::Tensor& state_indices,
+    const torch::Tensor& source_state_indices,
+    const int64_t num_decodes,
+    const int64_t num_actual_tokens,
+    const int64_t tp_size,
+    const bool reorder_input);
+
 void gdn_replayssm_spec_decode(
     torch::Tensor& out,
     const torch::Tensor& q,
@@ -341,12 +365,14 @@ void gdn_replayssm_spec_decode(
     const torch::Tensor& write_pos,
     const torch::Tensor& cache_base,
     const torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    const bool write_pending_metadata,
     const int64_t max_cache_len,
     const int64_t max_spec_len,
     const double scale,
     const bool use_qk_l2norm_in_kernel,
     const int64_t null_block_id);
-
 void gdn_replayssm_stage_conv(
     torch::Tensor& q,
     torch::Tensor& k,
@@ -369,6 +395,30 @@ void gdn_replayssm_stage_conv(
     const std::string& activation,
     const int64_t null_block_id);
 
+void gdn_replayssm_copy_slots(
+    torch::Tensor& d_cache,
+    torch::Tensor& k_cache,
+    torch::Tensor& g_cache,
+    torch::Tensor& write_pos,
+    torch::Tensor& cache_base,
+    torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    torch::Tensor& conv_pending,
+    const torch::Tensor& src_indices,
+    const torch::Tensor& dst_indices,
+    const int64_t null_block_id);
+
+void gdn_replayssm_reset_slots(
+    torch::Tensor& write_pos,
+    torch::Tensor& cache_base,
+    torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    const torch::Tensor& state_indices,
+    const int64_t init_flush,
+    const int64_t null_block_id);
+
 void gdn_replayssm_commit_pending(
     torch::Tensor& conv_state,
     torch::Tensor& write_pos,
@@ -388,6 +438,21 @@ void gdn_replayssm_commit_pending(
 bool is_bmg(int64_t device_index);
 
 bool is_pvc(int64_t device_index);
+
+void kv_cache_copy_slots(
+    torch::Tensor& kv_cache,
+    const torch::Tensor& source_slots,
+    const torch::Tensor& destination_slots);
+
+void paged_tree_attention_xpu(
+    torch::Tensor& output,
+    const torch::Tensor& query,
+    const torch::Tensor& key_cache,
+    const torch::Tensor& value_cache,
+    const torch::Tensor& block_table,
+    const torch::Tensor& seq_lens,
+    const torch::Tensor& tree_bias,
+    const double scale);
 
 void exponential_2d_(
     torch::Tensor& tensor,

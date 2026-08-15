@@ -88,10 +88,10 @@ void require_optional_same_device(
   require_same_device(reference, tensor.value(), name);
 }
 
-template <typename scalar_t>
+template <typename scalar_t, typename topk_t>
 void qwen36_single_token_prologue_quant1_out_impl(
     const scalar_t* hidden_states,
-    const int64_t* topk_ids,
+    const topk_t* topk_ids,
     int64_t* expert_first_token_offset,
     int* unpermuted_row_to_permuted_row,
     int8_t* gemm1_a,
@@ -118,7 +118,7 @@ void qwen36_single_token_prologue_quant1_out_impl(
                    expert += local_range) {
                 int count = 0;
                 for (int k = 0; k < topk; ++k) {
-                  if (topk_ids[k] < expert) {
+                  if (static_cast<int64_t>(topk_ids[k]) < expert) {
                     count += 1;
                   }
                 }
@@ -127,11 +127,12 @@ void qwen36_single_token_prologue_quant1_out_impl(
 
               for (int row_id = local_id; row_id < topk;
                    row_id += local_range) {
-                const int64_t selected_expert = topk_ids[row_id];
+                const int64_t selected_expert =
+                    static_cast<int64_t>(topk_ids[row_id]);
                 int less = 0;
                 int prior_equal = 0;
                 for (int k = 0; k < topk; ++k) {
-                  const int64_t other = topk_ids[k];
+                  const int64_t other = static_cast<int64_t>(topk_ids[k]);
                   if (other < selected_expert) {
                     less += 1;
                   }
@@ -395,42 +396,52 @@ void qwen36_single_token_prologue_quant1_out(
       "qwen36 fused prologue+quant1 only supports bf16, fp16, and fp32 hidden_states");
   require_dtype(gemm1_a, "gemm1_a", torch::kInt8);
   require_dtype(gemm1_a_scales, "gemm1_a_scales", torch::kFloat32);
+  TORCH_CHECK(
+      topk_ids.scalar_type() == torch::kInt64 ||
+          topk_ids.scalar_type() == torch::kInt32,
+      "topk_ids dtype mismatch: expected Long or Int got ",
+      topk_ids.scalar_type());
+
+#define QWEN36_DISPATCH_SINGLE_TOKEN_PROLOGUE_QUANT1(HIDDEN_PTR)            \
+  do {                                                                      \
+    if (topk_ids.scalar_type() == torch::kInt64) {                          \
+      qwen36_single_token_prologue_quant1_out_impl(                         \
+          HIDDEN_PTR,                                                       \
+          topk_ids.data_ptr<int64_t>(),                                     \
+          expert_first_token_offset.data_ptr<int64_t>(),                    \
+          unpermuted_row_to_permuted_row.data_ptr<int>(),                   \
+          gemm1_a.data_ptr<int8_t>(),                                       \
+          gemm1_a_scales.data_ptr<float>(),                                 \
+          hidden_size,                                                      \
+          8,                                                                \
+          num_experts);                                                     \
+    } else {                                                                \
+      qwen36_single_token_prologue_quant1_out_impl(                         \
+          HIDDEN_PTR,                                                       \
+          topk_ids.data_ptr<int>(),                                         \
+          expert_first_token_offset.data_ptr<int64_t>(),                    \
+          unpermuted_row_to_permuted_row.data_ptr<int>(),                   \
+          gemm1_a.data_ptr<int8_t>(),                                       \
+          gemm1_a_scales.data_ptr<float>(),                                 \
+          hidden_size,                                                      \
+          8,                                                                \
+          num_experts);                                                     \
+    }                                                                       \
+  } while (false)
 
   if (hidden_states.scalar_type() == torch::kBFloat16) {
-    qwen36_single_token_prologue_quant1_out_impl(
+    QWEN36_DISPATCH_SINGLE_TOKEN_PROLOGUE_QUANT1(
         reinterpret_cast<const sycl::ext::oneapi::bfloat16*>(
-            hidden_states.data_ptr()),
-        topk_ids.data_ptr<int64_t>(),
-        expert_first_token_offset.data_ptr<int64_t>(),
-        unpermuted_row_to_permuted_row.data_ptr<int>(),
-        gemm1_a.data_ptr<int8_t>(),
-        gemm1_a_scales.data_ptr<float>(),
-        hidden_size,
-        8,
-        num_experts);
+            hidden_states.data_ptr()));
   } else if (hidden_states.scalar_type() == torch::kFloat16) {
-    qwen36_single_token_prologue_quant1_out_impl(
-        reinterpret_cast<const sycl::half*>(hidden_states.data_ptr()),
-        topk_ids.data_ptr<int64_t>(),
-        expert_first_token_offset.data_ptr<int64_t>(),
-        unpermuted_row_to_permuted_row.data_ptr<int>(),
-        gemm1_a.data_ptr<int8_t>(),
-        gemm1_a_scales.data_ptr<float>(),
-        hidden_size,
-        8,
-        num_experts);
+    QWEN36_DISPATCH_SINGLE_TOKEN_PROLOGUE_QUANT1(
+        reinterpret_cast<const sycl::half*>(hidden_states.data_ptr()));
   } else {
-    qwen36_single_token_prologue_quant1_out_impl(
-        hidden_states.data_ptr<float>(),
-        topk_ids.data_ptr<int64_t>(),
-        expert_first_token_offset.data_ptr<int64_t>(),
-        unpermuted_row_to_permuted_row.data_ptr<int>(),
-        gemm1_a.data_ptr<int8_t>(),
-        gemm1_a_scales.data_ptr<float>(),
-        hidden_size,
-        8,
-        num_experts);
+    QWEN36_DISPATCH_SINGLE_TOKEN_PROLOGUE_QUANT1(
+        hidden_states.data_ptr<float>());
   }
+
+#undef QWEN36_DISPATCH_SINGLE_TOKEN_PROLOGUE_QUANT1
 }
 
 template <typename scalar_t>
@@ -1112,7 +1123,11 @@ torch::Tensor qwen36_moe_w8a8_full_layerlet(
                         "expert_first_token_offset");
     require_same_device(hidden_states, output, "output");
 
-    require_dtype(topk_ids, "topk_ids", torch::kInt64);
+    TORCH_CHECK(
+        topk_ids.scalar_type() == torch::kInt64 ||
+            topk_ids.scalar_type() == torch::kInt32,
+        "topk_ids dtype mismatch: expected Long or Int got ",
+        topk_ids.scalar_type());
     require_dtype(topk_weights, "topk_weights", torch::kFloat32);
     require_dtype(workspace, "workspace", torch::kUInt8);
     require_dtype(

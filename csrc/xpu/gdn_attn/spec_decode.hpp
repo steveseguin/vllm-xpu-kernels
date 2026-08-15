@@ -384,7 +384,8 @@ struct select_accepted_state_indices_kernel {
       const int accepted_stride_0,
       const int rows,
       const int state_cols,
-      const bool has_num_accepted_tokens)
+      const bool has_num_accepted_tokens,
+      const bool prefix_base_state)
       : accepted_state_indices(accepted_state_indices),
         state_indices(state_indices),
         num_accepted_tokens(num_accepted_tokens),
@@ -393,7 +394,8 @@ struct select_accepted_state_indices_kernel {
         accepted_stride_0(accepted_stride_0),
         rows(rows),
         state_cols(state_cols),
-        has_num_accepted_tokens(has_num_accepted_tokens) {}
+        has_num_accepted_tokens(has_num_accepted_tokens),
+        prefix_base_state(prefix_base_state) {}
 
   static inline sycl::nd_range<1> get_nd_range(const int rows) {
     sycl::range<1> local(group_size);
@@ -408,7 +410,13 @@ struct select_accepted_state_indices_kernel {
     }
     int offset = 0;
     if (has_num_accepted_tokens) {
-      offset = num_accepted_tokens[row * accepted_stride_0] - 1;
+      // Native packed state tables normally publish "state after packed row j"
+      // in column j, so accepted N tokens means the next spec pass starts from
+      // column N-1.  Prefix-base mode reserves column 0 for the unmodified
+      // running/base state and shifts exact prefix state after row j to column
+      // j+1, so the source column becomes N.
+      offset = num_accepted_tokens[row * accepted_stride_0] -
+               (prefix_base_state ? 0 : 1);
       offset = sycl::max(0, sycl::min(offset, state_cols - 1));
     }
     accepted_state_indices[row] =
@@ -425,6 +433,7 @@ struct select_accepted_state_indices_kernel {
   const int rows;
   const int state_cols;
   const bool has_num_accepted_tokens;
+  const bool prefix_base_state;
 };
 
 struct select_state_column_kernel {
@@ -770,7 +779,8 @@ struct store_conv_states_exact_kernel {
       const int num_v_heads,
       const int head_v_dim,
       const int qkvz_elems,
-      const int conv_elems)
+      const int conv_elems,
+      const bool prefix_base_state)
       : conv_states(conv_states),
         conv_states_stride_0(conv_states_stride_0),
         base_conv_states(base_conv_states),
@@ -789,7 +799,8 @@ struct store_conv_states_exact_kernel {
         num_v_heads(num_v_heads),
         head_v_dim(head_v_dim),
         qkvz_elems(qkvz_elems),
-        conv_elems(conv_elems) {}
+        conv_elems(conv_elems),
+        prefix_base_state(prefix_base_state) {}
 
   static inline sycl::nd_range<3> get_nd_range(
       const int rows,
@@ -879,8 +890,18 @@ struct store_conv_states_exact_kernel {
     if (seq_start + spec_pos >= seq_end) {
       return;
     }
+    int dst_col = spec_pos;
+    if (prefix_base_state) {
+      // Column 0 is reserved as the unmodified base/running state. Publish
+      // exact prefixes to columns 1..N and leave any overflow row (normally the
+      // target-owned bonus row) as output-only.
+      dst_col = spec_pos + 1;
+      if (dst_col >= spec_loop_len) {
+        return;
+      }
+    }
     const int dst_state =
-        state_indices[row * state_stride_0 + spec_pos * state_stride_1];
+        state_indices[row * state_stride_0 + dst_col * state_stride_1];
     if (dst_state <= 0) {
       return;
     }
@@ -910,6 +931,7 @@ struct store_conv_states_exact_kernel {
   const int head_v_dim;
   const int qkvz_elems;
   const int conv_elems;
+  const bool prefix_base_state;
 };
 
 template <typename StateT>
@@ -1528,7 +1550,7 @@ struct causal_conv1d_spec_kernel {
   const int conv_elems;
 };
 
-template <typename T, int Width, bool ReorderInput>
+template <typename T, int Width, bool ReorderInput, bool LoopRows = false>
 struct causal_conv1d_indexed_decode_kernel {
   static constexpr int sub_group_size = 32;
   static constexpr int group_size = 256;
@@ -1592,7 +1614,7 @@ struct causal_conv1d_indexed_decode_kernel {
     const int groups_per_token =
         (qkvz_elems + elems_per_group - 1) / elems_per_group;
     sycl::range<2> local(1, group_size);
-    sycl::range<2> global(rows, groups_per_token);
+    sycl::range<2> global(LoopRows ? 1 : rows, groups_per_token);
     return sycl::nd_range<2>(global * local, local);
   }
 
@@ -1613,206 +1635,211 @@ struct causal_conv1d_indexed_decode_kernel {
 
   [[sycl::reqd_sub_group_size(sub_group_size)]] void
   operator()(sycl::nd_item<2> item) const {
-    const int row = item.get_group(0);
+    const int row_group = item.get_group(0);
     const int local_group_id = item.get_group(1);
     const int local_id = item.get_local_linear_id();
     const int qkvz_elems_id =
         local_group_id * elems_per_group + local_id * elems_per_item;
 
-    if (row >= rows || qkvz_elems_id >= qkvz_elems) {
+    if (qkvz_elems_id >= qkvz_elems) {
       return;
     }
 
-    const int output_token = token_indices[row];
-    const int dst_state = state_indices[row];
-    if (output_token < 0 || output_token >= num_actual_tokens ||
-        dst_state < 0) {
-      return;
-    }
-    const int src_state = source_state_id(row, dst_state);
-    if (src_state < 0) {
-      return;
-    }
+    const int row_begin = LoopRows ? 0 : row_group;
+    const int row_end = LoopRows ? rows : row_group + 1;
+    for (int row = row_begin; row < row_end; ++row) {
+      const int output_token = token_indices[row];
+      const int dst_state = state_indices[row];
+      if (output_token < 0 || output_token >= num_actual_tokens ||
+          dst_state < 0) {
+        continue;
+      }
+      const int src_state = source_state_id(row, dst_state);
+      if (src_state < 0) {
+        continue;
+      }
 
-    const int q_dim = head_k_dim;
-    const int k_dim = head_k_dim;
-    const int v_dim = head_v_dim * num_v_heads / num_k_heads;
-    const int z_dim = head_v_dim * num_v_heads / num_k_heads;
-    const int qkvz_dim = q_dim + k_dim + v_dim + z_dim;
+      const int q_dim = head_k_dim;
+      const int k_dim = head_k_dim;
+      const int v_dim = head_v_dim * num_v_heads / num_k_heads;
+      const int z_dim = head_v_dim * num_v_heads / num_k_heads;
+      const int qkvz_dim = q_dim + k_dim + v_dim + z_dim;
 
-    int k_heads_id = qkvz_elems_id / qkvz_dim;
-    int qkvz_dim_id = qkvz_elems_id % qkvz_dim;
+      int k_heads_id = qkvz_elems_id / qkvz_dim;
+      int qkvz_dim_id = qkvz_elems_id % qkvz_dim;
 
-    if constexpr (ReorderInput) {
-      if (qkvz_elems_id < num_v_heads) {
-        int out_step = row * num_v_heads;
-        int in_step = output_token * num_v_heads;
+      if constexpr (ReorderInput) {
+        if (qkvz_elems_id < num_v_heads) {
+          int out_step = row * num_v_heads;
+          int in_step = output_token * num_v_heads;
+#pragma unroll
+          for (int e = 0; e < elems_per_item; ++e) {
+            b_out[out_step + qkvz_elems_id + e] =
+                mixed_ba[in_step * 2 + qkvz_elems_id + e];
+            a_out[out_step + qkvz_elems_id + e] =
+                mixed_ba[in_step * 2 + num_v_heads + qkvz_dim_id + e];
+          }
+        }
+      } else {
+        if (qkvz_dim_id < (num_v_heads / num_k_heads)) {
+          int out_step =
+              row * num_v_heads + k_heads_id * num_v_heads / num_k_heads;
+          int in_step = output_token * num_v_heads +
+                        k_heads_id * num_v_heads / num_k_heads;
+          const int ba_elems_per_item =
+              sycl::min(elems_per_item, num_v_heads / num_k_heads);
+#pragma unroll
+          for (int e = 0; e < ba_elems_per_item; ++e) {
+            b_out[out_step + qkvz_dim_id + e] =
+                mixed_ba[in_step * 2 + qkvz_dim_id + e];
+            a_out[out_step + qkvz_dim_id + e] = mixed_ba
+                [in_step * 2 + num_v_heads / num_k_heads + qkvz_dim_id + e];
+          }
+        }
+      }
+
+      int mixed_qkvz_id = qkvz_elems_id;
+      bool is_q = false;
+      bool is_k = false;
+      bool is_v = false;
+      bool is_z = false;
+
+      if (qkvz_dim_id < q_dim) {
+        is_q = true;
+        if constexpr (ReorderInput) {
+          mixed_qkvz_id = k_heads_id * k_dim + qkvz_dim_id;
+        }
+      } else if (qkvz_dim_id < q_dim + k_dim) {
+        is_k = true;
+        if constexpr (ReorderInput) {
+          mixed_qkvz_id = num_k_heads * head_k_dim + k_heads_id * k_dim +
+                          qkvz_dim_id - q_dim;
+        }
+      } else if (qkvz_dim_id < q_dim + k_dim + v_dim) {
+        is_v = true;
+        if constexpr (ReorderInput) {
+          mixed_qkvz_id = 2 * num_k_heads * head_k_dim + k_heads_id * v_dim +
+                          qkvz_dim_id - (q_dim + k_dim);
+        }
+      } else {
+        is_z = true;
+        if constexpr (ReorderInput) {
+          mixed_qkvz_id = 2 * num_k_heads * head_k_dim +
+                          num_v_heads * head_v_dim + k_heads_id * z_dim +
+                          qkvz_dim_id - (q_dim + k_dim + v_dim);
+        }
+      }
+
+      if (is_z) {
+        int z_elems_id =
+            k_heads_id * z_dim + qkvz_dim_id - (q_dim + k_dim + v_dim);
 #pragma unroll
         for (int e = 0; e < elems_per_item; ++e) {
-          b_out[out_step + qkvz_elems_id + e] =
-              mixed_ba[in_step * 2 + qkvz_elems_id + e];
-          a_out[out_step + qkvz_elems_id + e] =
-              mixed_ba[in_step * 2 + num_v_heads + qkvz_dim_id + e];
+          z_out[output_token * num_v_heads * head_v_dim + z_elems_id + e] =
+              mixed_qkvz[output_token * qkvz_elems + mixed_qkvz_id + e];
         }
+        continue;
       }
-    } else {
-      if (qkvz_dim_id < (num_v_heads / num_k_heads)) {
-        int out_step =
-            row * num_v_heads + k_heads_id * num_v_heads / num_k_heads;
-        int in_step = output_token * num_v_heads +
-                      k_heads_id * num_v_heads / num_k_heads;
-        const int ba_elems_per_item =
-            sycl::min(elems_per_item, num_v_heads / num_k_heads);
+
+      int reordered_elems_id = 0;
+      if (is_q) {
+        reordered_elems_id = k_heads_id * q_dim + qkvz_dim_id;
+      } else if (is_k) {
+        reordered_elems_id =
+            num_k_heads * q_dim + k_heads_id * k_dim + qkvz_dim_id - q_dim;
+      } else if (is_v) {
+        reordered_elems_id = num_k_heads * (q_dim + k_dim) +
+                             k_heads_id * v_dim + qkvz_dim_id - (q_dim + k_dim);
+      }
+
+      const T* src_conv_states_ptr =
+          conv_states + static_cast<int64_t>(src_state) * conv_states_stride_0;
+      T* dst_conv_states_ptr =
+          conv_states + static_cast<int64_t>(dst_state) * conv_states_stride_0;
+
+      T local_weights[Width * elems_per_item];
 #pragma unroll
-        for (int e = 0; e < ba_elems_per_item; ++e) {
-          b_out[out_step + qkvz_dim_id + e] =
-              mixed_ba[in_step * 2 + qkvz_dim_id + e];
-          a_out[out_step + qkvz_dim_id + e] =
-              mixed_ba
-                  [in_step * 2 + num_v_heads / num_k_heads + qkvz_dim_id + e];
+      for (int i = 0; i < Width; ++i) {
+#pragma unroll
+        for (int e = 0; e < elems_per_item; ++e) {
+          local_weights[Width * e + i] =
+              conv_weights[(reordered_elems_id + e) * Width + i];
         }
       }
-    }
 
-    int mixed_qkvz_id = qkvz_elems_id;
-    bool is_q = false;
-    bool is_k = false;
-    bool is_v = false;
-    bool is_z = false;
-
-    if (qkvz_dim_id < q_dim) {
-      is_q = true;
-      if constexpr (ReorderInput) {
-        mixed_qkvz_id = k_heads_id * k_dim + qkvz_dim_id;
+      T local_input[Width * elems_per_item];
+#pragma unroll
+      for (int i = 0; i < Width - 1; ++i) {
+#pragma unroll
+        for (int e = 0; e < elems_per_item; ++e) {
+          local_input[Width * e + i] =
+              src_conv_states_ptr[i * conv_elems + reordered_elems_id + e];
+        }
       }
-    } else if (qkvz_dim_id < q_dim + k_dim) {
-      is_k = true;
-      if constexpr (ReorderInput) {
-        mixed_qkvz_id = num_k_heads * head_k_dim + k_heads_id * k_dim +
-                        qkvz_dim_id - q_dim;
-      }
-    } else if (qkvz_dim_id < q_dim + k_dim + v_dim) {
-      is_v = true;
-      if constexpr (ReorderInput) {
-        mixed_qkvz_id = 2 * num_k_heads * head_k_dim + k_heads_id * v_dim +
-                        qkvz_dim_id - (q_dim + k_dim);
-      }
-    } else {
-      is_z = true;
-      if constexpr (ReorderInput) {
-        mixed_qkvz_id = 2 * num_k_heads * head_k_dim +
-                        num_v_heads * head_v_dim + k_heads_id * z_dim +
-                        qkvz_dim_id - (q_dim + k_dim + v_dim);
-      }
-    }
-
-    if (is_z) {
-      int z_elems_id =
-          k_heads_id * z_dim + qkvz_dim_id - (q_dim + k_dim + v_dim);
 #pragma unroll
       for (int e = 0; e < elems_per_item; ++e) {
-        z_out[output_token * num_v_heads * head_v_dim + z_elems_id + e] =
+        local_input[Width * e + Width - 1] =
             mixed_qkvz[output_token * qkvz_elems + mixed_qkvz_id + e];
       }
-      return;
-    }
 
-    int reordered_elems_id = 0;
-    if (is_q) {
-      reordered_elems_id = k_heads_id * q_dim + qkvz_dim_id;
-    } else if (is_k) {
-      reordered_elems_id =
-          num_k_heads * q_dim + k_heads_id * k_dim + qkvz_dim_id - q_dim;
-    } else if (is_v) {
-      reordered_elems_id = num_k_heads * (q_dim + k_dim) + k_heads_id * v_dim +
-                           qkvz_dim_id - (q_dim + k_dim);
-    }
-
-    const T* src_conv_states_ptr =
-        conv_states + static_cast<int64_t>(src_state) * conv_states_stride_0;
-    T* dst_conv_states_ptr =
-        conv_states + static_cast<int64_t>(dst_state) * conv_states_stride_0;
-
-    T local_weights[Width * elems_per_item];
-#pragma unroll
-    for (int i = 0; i < Width; ++i) {
+      float res[elems_per_item];
 #pragma unroll
       for (int e = 0; e < elems_per_item; ++e) {
-        local_weights[Width * e + i] =
-            conv_weights[(reordered_elems_id + e) * Width + i];
+        res[e] = conv_bias == nullptr
+                     ? 0.0f
+                     : static_cast<float>(conv_bias[reordered_elems_id + e]);
       }
-    }
+#pragma unroll
+      for (int i = 0; i < Width; ++i) {
+#pragma unroll
+        for (int e = 0; e < elems_per_item; ++e) {
+          res[e] += static_cast<float>(local_input[Width * e + i]) *
+                    static_cast<float>(local_weights[Width * e + i]);
+        }
+      }
 
-    T local_input[Width * elems_per_item];
+      if (act_mode == ActMode::silu) {
 #pragma unroll
-    for (int i = 0; i < Width - 1; ++i) {
+        for (int e = 0; e < elems_per_item; ++e) {
+          act_silu(res[e]);
+        }
+      } else if (act_mode == ActMode::swish) {
 #pragma unroll
-      for (int e = 0; e < elems_per_item; ++e) {
-        local_input[Width * e + i] =
-            src_conv_states_ptr[i * conv_elems + reordered_elems_id + e];
+        for (int e = 0; e < elems_per_item; ++e) {
+          act_swish(res[e]);
+        }
       }
-    }
-#pragma unroll
-    for (int e = 0; e < elems_per_item; ++e) {
-      local_input[Width * e + Width - 1] =
-          mixed_qkvz[output_token * qkvz_elems + mixed_qkvz_id + e];
-    }
-
-    float res[elems_per_item];
-#pragma unroll
-    for (int e = 0; e < elems_per_item; ++e) {
-      res[e] =
-          conv_bias == nullptr
-              ? 0.0f
-              : static_cast<float>(conv_bias[reordered_elems_id + e]);
-    }
-#pragma unroll
-    for (int i = 0; i < Width; ++i) {
-#pragma unroll
-      for (int e = 0; e < elems_per_item; ++e) {
-        res[e] += static_cast<float>(local_input[Width * e + i]) *
-                  static_cast<float>(local_weights[Width * e + i]);
-      }
-    }
-
-    if (act_mode == ActMode::silu) {
-#pragma unroll
-      for (int e = 0; e < elems_per_item; ++e) {
-        act_silu(res[e]);
-      }
-    } else if (act_mode == ActMode::swish) {
-#pragma unroll
-      for (int e = 0; e < elems_per_item; ++e) {
-        act_swish(res[e]);
-      }
-    }
 
 #pragma unroll
-    for (int i = 0; i < Width - 1; ++i) {
+      for (int i = 0; i < Width - 1; ++i) {
 #pragma unroll
-      for (int e = 0; e < elems_per_item; ++e) {
-        dst_conv_states_ptr[i * conv_elems + reordered_elems_id + e] =
-            local_input[Width * e + i + 1];
+        for (int e = 0; e < elems_per_item; ++e) {
+          dst_conv_states_ptr[i * conv_elems + reordered_elems_id + e] =
+              local_input[Width * e + i + 1];
+        }
       }
-    }
 
-    if (is_q) {
+      if (is_q) {
 #pragma unroll
-      for (int e = 0; e < elems_per_item; ++e) {
-        q_out[row * num_k_heads * q_dim + k_heads_id * q_dim + qkvz_dim_id +
-              e] = static_cast<T>(res[e]);
-      }
-    } else if (is_k) {
+        for (int e = 0; e < elems_per_item; ++e) {
+          q_out
+              [row * num_k_heads * q_dim + k_heads_id * q_dim + qkvz_dim_id +
+               e] = static_cast<T>(res[e]);
+        }
+      } else if (is_k) {
 #pragma unroll
-      for (int e = 0; e < elems_per_item; ++e) {
-        k_out[row * num_k_heads * k_dim + k_heads_id * k_dim + qkvz_dim_id -
-              q_dim + e] = static_cast<T>(res[e]);
-      }
-    } else if (is_v) {
+        for (int e = 0; e < elems_per_item; ++e) {
+          k_out
+              [row * num_k_heads * k_dim + k_heads_id * k_dim + qkvz_dim_id -
+               q_dim + e] = static_cast<T>(res[e]);
+        }
+      } else if (is_v) {
 #pragma unroll
-      for (int e = 0; e < elems_per_item; ++e) {
-        v_out[row * num_k_heads * v_dim + k_heads_id * v_dim + qkvz_dim_id -
-              (q_dim + k_dim) + e] = static_cast<T>(res[e]);
+        for (int e = 0; e < elems_per_item; ++e) {
+          v_out
+              [row * num_k_heads * v_dim + k_heads_id * v_dim + qkvz_dim_id -
+               (q_dim + k_dim) + e] = static_cast<T>(res[e]);
+        }
       }
     }
   }
@@ -1845,7 +1872,7 @@ struct causal_conv1d_indexed_decode_kernel {
   const int conv_elems;
 };
 
-template <typename T, typename StateT, int k_bucket_size>
+template <typename T, typename StateT, int k_bucket_size, bool LoopRows = false>
 struct gated_delta_rule_indexed_decode_kernel {
   static constexpr int sub_group_size = 32;
   static constexpr int group_size = 256;
@@ -1896,13 +1923,11 @@ struct gated_delta_rule_indexed_decode_kernel {
         num_v_heads(num_v_heads),
         head_v_dim(head_v_dim) {}
 
-  static inline sycl::nd_range<3> get_nd_range(
-      const int rows,
-      const int num_v_heads,
-      const int head_v_dim) {
+  static inline sycl::nd_range<3>
+  get_nd_range(const int rows, const int num_v_heads, const int head_v_dim) {
     int num_v_bucket = (head_v_dim + v_dim_per_group - 1) / v_dim_per_group;
     sycl::range<3> local(1, 1, group_size);
-    sycl::range<3> global(rows, num_v_heads, num_v_bucket);
+    sycl::range<3> global(LoopRows ? 1 : rows, num_v_heads, num_v_bucket);
     return sycl::nd_range<3>(global * local, local);
   }
 
@@ -1930,7 +1955,7 @@ struct gated_delta_rule_indexed_decode_kernel {
 
   [[sycl::reqd_sub_group_size(sub_group_size)]] void
   operator()(sycl::nd_item<3> item) const {
-    const int row = item.get_group(0);
+    const int row_group = item.get_group(0);
     const int num_v_heads_id = item.get_group(1);
     const int v_bucket_id = item.get_group(2);
 
@@ -1941,151 +1966,154 @@ struct gated_delta_rule_indexed_decode_kernel {
     const int kv_ratio = num_v_heads / num_k_heads;
     const int head_v_dim_id =
         v_bucket_id * v_dim_per_group + sg_id * v_dim_per_sg;
-    if (row >= rows || head_v_dim_id >= head_v_dim) {
+    if (head_v_dim_id >= head_v_dim) {
       return;
     }
 
-    const int output_token = token_indices[row];
-    const int dst_state = state_indices[row];
-    if (output_token < 0 || output_token >= num_actual_tokens ||
-        dst_state < 0) {
-      return;
-    }
-    const int src_state = source_state_id(row, dst_state);
-    if (src_state < 0) {
-      return;
-    }
+    const int row_begin = LoopRows ? 0 : row_group;
+    const int row_end = LoopRows ? rows : row_group + 1;
+    for (int row = row_begin; row < row_end; ++row) {
+      const int output_token = token_indices[row];
+      const int dst_state = state_indices[row];
+      if (output_token < 0 || output_token >= num_actual_tokens ||
+          dst_state < 0) {
+        continue;
+      }
+      const int src_state = source_state_id(row, dst_state);
+      if (src_state < 0) {
+        continue;
+      }
 
-    const float scale = 1.0f / sycl::sqrt(static_cast<float>(head_k_dim));
-    const float A_log_local = -sycl::exp(A_log[num_v_heads_id]);
-    const float dt_bias_local = static_cast<float>(dt_bias[num_v_heads_id]);
+      const float scale = 1.0f / sycl::sqrt(static_cast<float>(head_k_dim));
+      const float A_log_local = -sycl::exp(A_log[num_v_heads_id]);
+      const float dt_bias_local = static_cast<float>(dt_bias[num_v_heads_id]);
 
-    float state_local[v_dim_per_sg * k_bucket_size];
-    float q_local[k_bucket_size];
-    float k_local[k_bucket_size];
-    float v_local[v_dim_per_sg];
+      float state_local[v_dim_per_sg * k_bucket_size];
+      float q_local[k_bucket_size];
+      float k_local[k_bucket_size];
+      float v_local[v_dim_per_sg];
 
-    const StateT* src_state_ptr =
-        ssm_state + static_cast<int64_t>(src_state) * ssm_state_stride_0 +
-        num_v_heads_id * head_k_dim * head_v_dim;
-    StateT* dst_state_ptr =
-        ssm_state + static_cast<int64_t>(dst_state) * ssm_state_stride_0 +
-        num_v_heads_id * head_k_dim * head_v_dim;
+      const StateT* src_state_ptr =
+          ssm_state + static_cast<int64_t>(src_state) * ssm_state_stride_0 +
+          num_v_heads_id * head_k_dim * head_v_dim;
+      StateT* dst_state_ptr =
+          ssm_state + static_cast<int64_t>(dst_state) * ssm_state_stride_0 +
+          num_v_heads_id * head_k_dim * head_v_dim;
 
 #pragma unroll
-    for (int j = 0; j < v_dim_per_sg; ++j) {
+      for (int j = 0; j < v_dim_per_sg; ++j) {
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+          state_local[j * k_bucket_size + i] =
+              static_cast<float>(src_state_ptr
+                                     [(k_bucket_size * sg_local_id + i) +
+                                      (head_v_dim_id + j) * head_k_dim]);
+        }
+      }
+
+      const float b_local =
+          static_cast<float>(b[row * num_v_heads + num_v_heads_id]);
+      const float beta = act_sigmoid(b_local);
+      const float a_local =
+          static_cast<float>(a[row * num_v_heads + num_v_heads_id]) +
+          dt_bias_local;
+      const float g = sycl::exp(A_log_local * act_softplus(a_local));
+
+      float q_sum = 0.0f;
+      float k_sum = 0.0f;
 #pragma unroll
       for (int i = 0; i < k_bucket_size; ++i) {
-        state_local[j * k_bucket_size + i] = static_cast<float>(
-            src_state_ptr[(k_bucket_size * sg_local_id + i) +
-                          (head_v_dim_id + j) * head_k_dim]);
+        q_local[i] = static_cast<float>(
+            q[row * num_k_heads * head_k_dim +
+              (num_v_heads_id / kv_ratio) * head_k_dim +
+              (k_bucket_size * sg_local_id + i)]);
+        k_local[i] = static_cast<float>(
+            k[row * num_k_heads * head_k_dim +
+              (num_v_heads_id / kv_ratio) * head_k_dim +
+              (k_bucket_size * sg_local_id + i)]);
+        q_sum += q_local[i] * q_local[i];
+        k_sum += k_local[i] * k_local[i];
       }
-    }
-
-    const float b_local =
-        static_cast<float>(b[row * num_v_heads + num_v_heads_id]);
-    const float beta = act_sigmoid(b_local);
-    const float a_local =
-        static_cast<float>(a[row * num_v_heads + num_v_heads_id]) +
-        dt_bias_local;
-    const float g = sycl::exp(A_log_local * act_softplus(a_local));
-
-    float q_sum = 0.0f;
-    float k_sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < k_bucket_size; ++i) {
-      q_local[i] =
-          static_cast<float>(
-              q[row * num_k_heads * head_k_dim +
-                (num_v_heads_id / kv_ratio) * head_k_dim +
-                (k_bucket_size * sg_local_id + i)]);
-      k_local[i] =
-          static_cast<float>(
-              k[row * num_k_heads * head_k_dim +
-                (num_v_heads_id / kv_ratio) * head_k_dim +
-                (k_bucket_size * sg_local_id + i)]);
-      q_sum += q_local[i] * q_local[i];
-      k_sum += k_local[i] * k_local[i];
-    }
-    q_sum = sycl::reduce_over_group(sg, q_sum, sycl::plus<>());
-    k_sum = sycl::reduce_over_group(sg, k_sum, sycl::plus<>());
-    q_sum += eps;
-    k_sum += eps;
-#pragma unroll
-    for (int i = 0; i < k_bucket_size; ++i) {
-      q_local[i] /= sycl::sqrt(q_sum);
-      q_local[i] *= scale;
-      k_local[i] /= sycl::sqrt(k_sum);
-    }
-
-    float kv_mem[v_dim_per_sg];
-#pragma unroll
-    for (int i = 0; i < v_dim_per_sg; ++i) {
-      kv_mem[i] = 0.0f;
-    }
-
-#pragma unroll
-    for (int j = 0; j < v_dim_per_sg; ++j) {
+      q_sum = sycl::reduce_over_group(sg, q_sum, sycl::plus<>());
+      k_sum = sycl::reduce_over_group(sg, k_sum, sycl::plus<>());
+      q_sum += eps;
+      k_sum += eps;
 #pragma unroll
       for (int i = 0; i < k_bucket_size; ++i) {
-        state_local[j * k_bucket_size + i] *= g;
-        kv_mem[j] += state_local[j * k_bucket_size + i] * k_local[i];
+        q_local[i] /= sycl::sqrt(q_sum);
+        q_local[i] *= scale;
+        k_local[i] /= sycl::sqrt(k_sum);
       }
-    }
-#pragma unroll
-    for (int i = 0; i < v_dim_per_sg; ++i) {
-      kv_mem[i] = sycl::reduce_over_group(sg, kv_mem[i], sycl::plus<>());
-    }
 
-#pragma unroll
-    for (int i = 0; i < v_dim_per_sg; ++i) {
-      v_local[i] =
-          static_cast<float>(
-              v[row * num_v_heads * head_v_dim +
-                num_v_heads_id * head_v_dim + head_v_dim_id + i]);
-    }
-
-    float delta[v_dim_per_sg];
-#pragma unroll
-    for (int i = 0; i < v_dim_per_sg; ++i) {
-      delta[i] = (v_local[i] - kv_mem[i]) * beta;
-    }
-
-    float res[v_dim_per_sg];
-#pragma unroll
-    for (int i = 0; i < v_dim_per_sg; ++i) {
-      res[i] = 0.0f;
-    }
-#pragma unroll
-    for (int j = 0; j < v_dim_per_sg; ++j) {
-#pragma unroll
-      for (int i = 0; i < k_bucket_size; ++i) {
-        state_local[j * k_bucket_size + i] += k_local[i] * delta[j];
-        res[j] += state_local[j * k_bucket_size + i] * q_local[i];
-      }
-    }
-#pragma unroll
-    for (int i = 0; i < v_dim_per_sg; ++i) {
-      res[i] = sycl::reduce_over_group(sg, res[i], sycl::plus<>());
-    }
-
-    if (sg_local_id == 0) {
+      float kv_mem[v_dim_per_sg];
 #pragma unroll
       for (int i = 0; i < v_dim_per_sg; ++i) {
-        core_attn_out
-            [output_token * num_v_heads * head_v_dim +
-             num_v_heads_id * head_v_dim + head_v_dim_id + i] =
-                static_cast<T>(res[i]);
+        kv_mem[i] = 0.0f;
       }
-    }
 
 #pragma unroll
-    for (int j = 0; j < v_dim_per_sg; ++j) {
+      for (int j = 0; j < v_dim_per_sg; ++j) {
 #pragma unroll
-      for (int i = 0; i < k_bucket_size; ++i) {
-        dst_state_ptr[(k_bucket_size * sg_local_id + i) +
-                      (head_v_dim_id + j) * head_k_dim] =
-            static_cast<StateT>(state_local[j * k_bucket_size + i]);
+        for (int i = 0; i < k_bucket_size; ++i) {
+          state_local[j * k_bucket_size + i] *= g;
+          kv_mem[j] += state_local[j * k_bucket_size + i] * k_local[i];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < v_dim_per_sg; ++i) {
+        kv_mem[i] = sycl::reduce_over_group(sg, kv_mem[i], sycl::plus<>());
+      }
+
+#pragma unroll
+      for (int i = 0; i < v_dim_per_sg; ++i) {
+        v_local[i] = static_cast<float>(
+            v[row * num_v_heads * head_v_dim + num_v_heads_id * head_v_dim +
+              head_v_dim_id + i]);
+      }
+
+      float delta[v_dim_per_sg];
+#pragma unroll
+      for (int i = 0; i < v_dim_per_sg; ++i) {
+        delta[i] = (v_local[i] - kv_mem[i]) * beta;
+      }
+
+      float res[v_dim_per_sg];
+#pragma unroll
+      for (int i = 0; i < v_dim_per_sg; ++i) {
+        res[i] = 0.0f;
+      }
+#pragma unroll
+      for (int j = 0; j < v_dim_per_sg; ++j) {
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+          state_local[j * k_bucket_size + i] += k_local[i] * delta[j];
+          res[j] += state_local[j * k_bucket_size + i] * q_local[i];
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < v_dim_per_sg; ++i) {
+        res[i] = sycl::reduce_over_group(sg, res[i], sycl::plus<>());
+      }
+
+      if (sg_local_id == 0) {
+#pragma unroll
+        for (int i = 0; i < v_dim_per_sg; ++i) {
+          core_attn_out
+              [output_token * num_v_heads * head_v_dim +
+               num_v_heads_id * head_v_dim + head_v_dim_id + i] =
+                  static_cast<T>(res[i]);
+        }
+      }
+
+#pragma unroll
+      for (int j = 0; j < v_dim_per_sg; ++j) {
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+          dst_state_ptr
+              [(k_bucket_size * sg_local_id + i) +
+               (head_v_dim_id + j) * head_k_dim] =
+                  static_cast<StateT>(state_local[j * k_bucket_size + i]);
+        }
       }
     }
   }
@@ -2148,7 +2176,8 @@ struct gated_delta_rule_spec_kernel {
       const int num_k_heads,
       const int head_k_dim,
       const int num_v_heads,
-      const int head_v_dim)
+      const int head_v_dim,
+      const bool prefix_base_state)
       : core_attn_out(core_attn_out),
         q(q),
         k(k),
@@ -2174,7 +2203,8 @@ struct gated_delta_rule_spec_kernel {
         num_k_heads(num_k_heads),
         head_k_dim(head_k_dim),
         num_v_heads(num_v_heads),
-        head_v_dim(head_v_dim) {}
+        head_v_dim(head_v_dim),
+        prefix_base_state(prefix_base_state) {}
 
   static inline sycl::nd_range<3> get_nd_range(
       const int batch_size,
@@ -2349,8 +2379,15 @@ struct gated_delta_rule_spec_kernel {
         }
       }
 
+      int dst_col = spec_pos;
+      if (prefix_base_state) {
+        dst_col = spec_pos + 1;
+        if (dst_col >= state_cols) {
+          continue;
+        }
+      }
       const int dst_state_id =
-          state_indices[batch_id * state_stride_0 + spec_pos * state_stride_1];
+          state_indices[batch_id * state_stride_0 + dst_col * state_stride_1];
       if (dst_state_id > 0) {
         StateT* dst_state_ptr =
             ssm_state +
@@ -2394,6 +2431,7 @@ struct gated_delta_rule_spec_kernel {
   const int head_k_dim;
   const int num_v_heads;
   const int head_v_dim;
+  const bool prefix_base_state;
 };
 
 template <
@@ -2526,7 +2564,11 @@ struct gdn_replayssm_stage_conv_kernel {
       const int dim,
       const int rel_pos) const {
     if (rel_pos < 0) {
-      const int state_pos = state_len + rel_pos;
+      // ReplaySSM keeps the active causal-conv history in the first
+      // Width-1 columns of conv_state.  Do not read from the physical tail:
+      // Qwen GDN conv_state can have an extra column, while commit/fallback
+      // both treat columns [0, Width-2] as the window to shift.
+      const int state_pos = (Width - 1) + rel_pos;
       if (!valid_slot || state_pos < 0 || state_pos >= state_len) {
         return T(0);
       }
@@ -2629,7 +2671,10 @@ struct gdn_replayssm_stage_conv_kernel {
             slot, valid_slot, seq_start, seq_len, spec_pos, dim, rel_pos);
         const T w = conv_weights[static_cast<int64_t>(dim) * weight_stride_0 +
                                  static_cast<int64_t>(i) * weight_stride_1];
-        res += static_cast<float>(x) * static_cast<float>(w);
+        // Match causal_conv1d_update: BF16/FP16 rounds each product before
+        // accumulation into FP32. Promoting both operands first changes Q/K/V
+        // by one or two ULPs and has failed endpoint canaries historically.
+        res += static_cast<float>(T(x * w));
       }
 
       if (act_mode == ActMode::silu) {
@@ -3360,7 +3405,8 @@ inline void select_accepted_state_indices(
     torch::Tensor& accepted_state_indices,
     const torch::Tensor& state_indices,
     const std::optional<torch::Tensor>& num_accepted_tokens,
-    const int num_spec_decodes) {
+    const int num_spec_decodes,
+    const bool prefix_base_state = false) {
   using KERNEL = select_accepted_state_indices_kernel;
   const bool has_num_accepted_tokens = num_accepted_tokens.has_value();
   auto range = KERNEL::get_nd_range(num_spec_decodes);
@@ -3376,7 +3422,8 @@ inline void select_accepted_state_indices(
         has_num_accepted_tokens ? num_accepted_tokens->stride(0) : 0,
         num_spec_decodes,
         state_indices.size(1),
-        has_num_accepted_tokens);
+        has_num_accepted_tokens,
+        prefix_base_state);
     cgh.parallel_for(range, task);
   });
 }
@@ -3664,7 +3711,8 @@ void store_conv_states_exact_launcher(
     const int num_k_heads,
     const int head_k_dim,
     const int num_v_heads,
-    const int head_v_dim) {
+    const int head_v_dim,
+    const bool prefix_base_state) {
   using KERNEL = store_conv_states_exact_kernel<T, Width, ReorderInput>;
   auto range =
       KERNEL::get_nd_range(num_spec_decodes, spec_loop_len, conv_states.size(2));
@@ -3688,7 +3736,8 @@ void store_conv_states_exact_launcher(
         num_v_heads,
         head_v_dim,
         mixed_qkvz.size(1),
-        conv_states.size(2));
+        conv_states.size(2),
+        prefix_base_state);
     cgh.parallel_for(range, task);
   });
 }
@@ -3709,7 +3758,8 @@ void store_conv_states_exact(
     const int head_k_dim,
     const int num_v_heads,
     const int head_v_dim,
-    const bool reorder_input) {
+    const bool reorder_input,
+    const bool prefix_base_state = false) {
   const int width = base_conv_states.size(1) + 1;
 #define STORE_EXACT_WIDTH_CASE(width_value, reorder_value)                 \
   store_conv_states_exact_launcher<T, width_value, reorder_value>(         \
@@ -3726,7 +3776,8 @@ void store_conv_states_exact(
       num_k_heads,                                                         \
       head_k_dim,                                                          \
       num_v_heads,                                                         \
-      head_v_dim)
+      head_v_dim,                                                          \
+      prefix_base_state)
 
 #define STORE_EXACT_WIDTH_DISPATCH(reorder_value) \
   switch (width) {                                \
@@ -4527,7 +4578,7 @@ void gdn_spec_fused(
   }
 }
 
-template <typename T, int Width, bool ReorderInput>
+template <typename T, int Width, bool ReorderInput, bool LoopRows = false>
 void causal_conv1d_indexed_decode_launcher(
     sycl::queue& queue,
     torch::Tensor& q_out,
@@ -4547,7 +4598,8 @@ void causal_conv1d_indexed_decode_launcher(
     const ActMode& act_mode,
     const int rows,
     const int num_actual_tokens) {
-  using KERNEL = causal_conv1d_indexed_decode_kernel<T, Width, ReorderInput>;
+  using KERNEL =
+      causal_conv1d_indexed_decode_kernel<T, Width, ReorderInput, LoopRows>;
   auto range = KERNEL::get_nd_range(rows, mixed_qkvz.size(1));
   const bool has_source_state_indices = source_state_indices.has_value();
   queue.submit([&](sycl::handler& cgh) {
@@ -4585,7 +4637,7 @@ void causal_conv1d_indexed_decode_launcher(
   });
 }
 
-template <typename T>
+template <typename T, bool LoopRows = false>
 void causal_conv1d_indexed_decode(
     sycl::queue& queue,
     torch::Tensor& q_out,
@@ -4607,45 +4659,49 @@ void causal_conv1d_indexed_decode(
     const int num_actual_tokens,
     const bool reorder_input) {
   const int width = conv_weights.size(1);
-#define INDEXED_WIDTH_CASE(width_value, reorder_value)                       \
-  causal_conv1d_indexed_decode_launcher<T, width_value, reorder_value>(      \
-      queue,                                                                 \
-      q_out,                                                                 \
-      k_out,                                                                 \
-      v_out,                                                                 \
-      z_out,                                                                 \
-      b_out,                                                                 \
-      a_out,                                                                 \
-      mixed_qkvz,                                                            \
-      mixed_ba,                                                              \
-      conv_weights,                                                          \
-      conv_bias,                                                             \
-      conv_states,                                                           \
-      token_indices,                                                         \
-      state_indices,                                                         \
-      source_state_indices,                                                  \
-      act_mode,                                                              \
-      rows,                                                                  \
+#define INDEXED_WIDTH_CASE(width_value, reorder_value) \
+  causal_conv1d_indexed_decode_launcher<               \
+      T,                                               \
+      width_value,                                     \
+      reorder_value,                                   \
+      LoopRows>(                                       \
+      queue,                                           \
+      q_out,                                           \
+      k_out,                                           \
+      v_out,                                           \
+      z_out,                                           \
+      b_out,                                           \
+      a_out,                                           \
+      mixed_qkvz,                                      \
+      mixed_ba,                                        \
+      conv_weights,                                    \
+      conv_bias,                                       \
+      conv_states,                                     \
+      token_indices,                                   \
+      state_indices,                                   \
+      source_state_indices,                            \
+      act_mode,                                        \
+      rows,                                            \
       num_actual_tokens)
 
-#define INDEXED_WIDTH_DISPATCH(reorder_value) \
-  switch (width) {                             \
-    case 1:                                    \
-      INDEXED_WIDTH_CASE(1, reorder_value);    \
-      break;                                   \
-    case 2:                                    \
-      INDEXED_WIDTH_CASE(2, reorder_value);    \
-      break;                                   \
-    case 3:                                    \
-      INDEXED_WIDTH_CASE(3, reorder_value);    \
-      break;                                   \
-    case 4:                                    \
-      INDEXED_WIDTH_CASE(4, reorder_value);    \
-      break;                                   \
-    case 5:                                    \
-      INDEXED_WIDTH_CASE(5, reorder_value);    \
-      break;                                   \
-    default:                                   \
+#define INDEXED_WIDTH_DISPATCH(reorder_value)                    \
+  switch (width) {                                               \
+    case 1:                                                      \
+      INDEXED_WIDTH_CASE(1, reorder_value);                      \
+      break;                                                     \
+    case 2:                                                      \
+      INDEXED_WIDTH_CASE(2, reorder_value);                      \
+      break;                                                     \
+    case 3:                                                      \
+      INDEXED_WIDTH_CASE(3, reorder_value);                      \
+      break;                                                     \
+    case 4:                                                      \
+      INDEXED_WIDTH_CASE(4, reorder_value);                      \
+      break;                                                     \
+    case 5:                                                      \
+      INDEXED_WIDTH_CASE(5, reorder_value);                      \
+      break;                                                     \
+    default:                                                     \
       TORCH_CHECK(false, "Unsupported GDN conv width: ", width); \
   }
 
@@ -4658,7 +4714,7 @@ void causal_conv1d_indexed_decode(
 #undef INDEXED_WIDTH_CASE
 }
 
-template <typename T, typename StateT, int k_bucket_size>
+template <typename T, typename StateT, int k_bucket_size, bool LoopRows = false>
 void gated_delta_rule_indexed_decode_launcher(
     sycl::queue& queue,
     torch::Tensor& core_attn_out,
@@ -4675,7 +4731,11 @@ void gated_delta_rule_indexed_decode_launcher(
     const std::optional<torch::Tensor>& source_state_indices,
     const int rows,
     const int num_actual_tokens) {
-  using KERNEL = gated_delta_rule_indexed_decode_kernel<T, StateT, k_bucket_size>;
+  using KERNEL = gated_delta_rule_indexed_decode_kernel<
+      T,
+      StateT,
+      k_bucket_size,
+      LoopRows>;
   auto range = KERNEL::get_nd_range(rows, v.size(1), v.size(2));
   const bool has_source_state_indices = source_state_indices.has_value();
   queue.submit([&](sycl::handler& cgh) {
@@ -4706,7 +4766,7 @@ void gated_delta_rule_indexed_decode_launcher(
   });
 }
 
-template <typename T, typename StateT>
+template <typename T, typename StateT, bool LoopRows = false>
 void gated_delta_rule_indexed_decode_bucket_dispatch(
     sycl::queue& queue,
     torch::Tensor& core_attn_out,
@@ -4726,7 +4786,7 @@ void gated_delta_rule_indexed_decode_bucket_dispatch(
   const int k_bucket_size = q.size(2) / 32;
   switch (k_bucket_size) {
     case 1:
-      gated_delta_rule_indexed_decode_launcher<T, StateT, 1>(
+      gated_delta_rule_indexed_decode_launcher<T, StateT, 1, LoopRows>(
           queue,
           core_attn_out,
           q,
@@ -4744,7 +4804,7 @@ void gated_delta_rule_indexed_decode_bucket_dispatch(
           num_actual_tokens);
       break;
     case 2:
-      gated_delta_rule_indexed_decode_launcher<T, StateT, 2>(
+      gated_delta_rule_indexed_decode_launcher<T, StateT, 2, LoopRows>(
           queue,
           core_attn_out,
           q,
@@ -4762,7 +4822,7 @@ void gated_delta_rule_indexed_decode_bucket_dispatch(
           num_actual_tokens);
       break;
     case 4:
-      gated_delta_rule_indexed_decode_launcher<T, StateT, 4>(
+      gated_delta_rule_indexed_decode_launcher<T, StateT, 4, LoopRows>(
           queue,
           core_attn_out,
           q,
@@ -4780,7 +4840,7 @@ void gated_delta_rule_indexed_decode_bucket_dispatch(
           num_actual_tokens);
       break;
     case 8:
-      gated_delta_rule_indexed_decode_launcher<T, StateT, 8>(
+      gated_delta_rule_indexed_decode_launcher<T, StateT, 8, LoopRows>(
           queue,
           core_attn_out,
           q,
@@ -4802,7 +4862,7 @@ void gated_delta_rule_indexed_decode_bucket_dispatch(
   }
 }
 
-template <typename T>
+template <typename T, bool LoopRows = false>
 void gated_delta_rule_indexed_decode(
     sycl::queue& queue,
     torch::Tensor& core_attn_out,
@@ -4820,7 +4880,7 @@ void gated_delta_rule_indexed_decode(
     const int rows,
     const int num_actual_tokens) {
   if (ssm_state.scalar_type() == at::kFloat) {
-    gated_delta_rule_indexed_decode_bucket_dispatch<T, float>(
+    gated_delta_rule_indexed_decode_bucket_dispatch<T, float, LoopRows>(
         queue,
         core_attn_out,
         q,
@@ -4839,7 +4899,8 @@ void gated_delta_rule_indexed_decode(
   } else if (ssm_state.scalar_type() == at::kBFloat16) {
     gated_delta_rule_indexed_decode_bucket_dispatch<
         T,
-        sycl::ext::oneapi::bfloat16>(
+        sycl::ext::oneapi::bfloat16,
+        LoopRows>(
         queue,
         core_attn_out,
         q,
@@ -4856,7 +4917,7 @@ void gated_delta_rule_indexed_decode(
         rows,
         num_actual_tokens);
   } else if (ssm_state.scalar_type() == at::kHalf) {
-    gated_delta_rule_indexed_decode_bucket_dispatch<T, sycl::half>(
+    gated_delta_rule_indexed_decode_bucket_dispatch<T, sycl::half, LoopRows>(
         queue,
         core_attn_out,
         q,
@@ -4897,7 +4958,8 @@ void gated_delta_rule_spec_launcher(
     const torch::Tensor& state_indices,
     const std::optional<torch::Tensor>& num_accepted_tokens,
     const int num_spec_decodes,
-    const int num_actual_tokens) {
+    const int num_actual_tokens,
+    const bool prefix_base_state = false) {
   using KERNEL = gated_delta_rule_spec_kernel<T, StateT, k_bucket_size>;
   auto range =
       KERNEL::get_nd_range(num_spec_decodes, v.size(1), v.size(2));
@@ -4931,7 +4993,8 @@ void gated_delta_rule_spec_launcher(
         q.size(1),
         q.size(2),
         v.size(1),
-        v.size(2));
+        v.size(2),
+        prefix_base_state);
     cgh.parallel_for(range, task);
   });
 }
@@ -4953,7 +5016,8 @@ void gated_delta_rule_spec_bucket_dispatch(
     const torch::Tensor& state_indices,
     const std::optional<torch::Tensor>& num_accepted_tokens,
     const int num_spec_decodes,
-    const int num_actual_tokens) {
+    const int num_actual_tokens,
+    const bool prefix_base_state = false) {
   const int k_bucket_size = q.size(2) / 32;
   switch (k_bucket_size) {
     case 1:
@@ -4973,7 +5037,8 @@ void gated_delta_rule_spec_bucket_dispatch(
           state_indices,
           num_accepted_tokens,
           num_spec_decodes,
-          num_actual_tokens);
+          num_actual_tokens,
+          prefix_base_state);
       break;
     case 2:
       gated_delta_rule_spec_launcher<T, StateT, 2>(
@@ -4992,7 +5057,8 @@ void gated_delta_rule_spec_bucket_dispatch(
           state_indices,
           num_accepted_tokens,
           num_spec_decodes,
-          num_actual_tokens);
+          num_actual_tokens,
+          prefix_base_state);
       break;
     case 4:
       gated_delta_rule_spec_launcher<T, StateT, 4>(
@@ -5011,7 +5077,8 @@ void gated_delta_rule_spec_bucket_dispatch(
           state_indices,
           num_accepted_tokens,
           num_spec_decodes,
-          num_actual_tokens);
+          num_actual_tokens,
+          prefix_base_state);
       break;
     case 8:
       gated_delta_rule_spec_launcher<T, StateT, 8>(
@@ -5030,7 +5097,8 @@ void gated_delta_rule_spec_bucket_dispatch(
           state_indices,
           num_accepted_tokens,
           num_spec_decodes,
-          num_actual_tokens);
+          num_actual_tokens,
+          prefix_base_state);
       break;
     default:
       TORCH_CHECK(false, "Unsupported GDN head_k_dim bucket: ", k_bucket_size);
@@ -5054,7 +5122,8 @@ void gated_delta_rule_spec(
     const torch::Tensor& state_indices,
     const std::optional<torch::Tensor>& num_accepted_tokens,
     const int num_spec_decodes,
-    const int num_actual_tokens) {
+    const int num_actual_tokens,
+    const bool prefix_base_state = false) {
   if (ssm_state.scalar_type() == at::kFloat) {
     gated_delta_rule_spec_bucket_dispatch<T, float>(
         queue,
@@ -5072,7 +5141,8 @@ void gated_delta_rule_spec(
         state_indices,
         num_accepted_tokens,
         num_spec_decodes,
-        num_actual_tokens);
+        num_actual_tokens,
+        prefix_base_state);
   } else if (ssm_state.scalar_type() == at::kBFloat16) {
     gated_delta_rule_spec_bucket_dispatch<T, sycl::ext::oneapi::bfloat16>(
         queue,
@@ -5090,7 +5160,8 @@ void gated_delta_rule_spec(
         state_indices,
         num_accepted_tokens,
         num_spec_decodes,
-        num_actual_tokens);
+        num_actual_tokens,
+        prefix_base_state);
   } else if (ssm_state.scalar_type() == at::kHalf) {
     gated_delta_rule_spec_bucket_dispatch<T, sycl::half>(
         queue,
@@ -5108,7 +5179,8 @@ void gated_delta_rule_spec(
         state_indices,
         num_accepted_tokens,
         num_spec_decodes,
-        num_actual_tokens);
+        num_actual_tokens,
+        prefix_base_state);
   } else {
     TORCH_CHECK(
         false,
@@ -5155,6 +5227,9 @@ struct gdn_replayssm_spec_kernel {
       const int* write_pos,
       const int* cache_base,
       const int8_t* is_flush,
+      int8_t* pending,
+      int* pending_len,
+      const bool write_pending_metadata,
       const int num_spec_decodes,
       const int num_k_heads,
       const int head_k_dim,
@@ -5186,6 +5261,9 @@ struct gdn_replayssm_spec_kernel {
         write_pos(write_pos),
         cache_base(cache_base),
         is_flush(is_flush),
+        pending(pending),
+        pending_len(pending_len),
+        write_pending_metadata(write_pending_metadata),
         num_spec_decodes(num_spec_decodes),
         num_k_heads(num_k_heads),
         head_k_dim(head_k_dim),
@@ -5279,6 +5357,12 @@ struct gdn_replayssm_spec_kernel {
     }
     if (spec_len > MaxSpecLen) {
       spec_len = MaxSpecLen;
+    }
+
+    if (write_pending_metadata && v_head == 0 && v_bucket_id == 0 &&
+        item.get_local_linear_id() == 0) {
+      pending[slot] = 1;
+      pending_len[slot] = spec_len;
     }
 
     const int wp = write_pos[slot];
@@ -5703,6 +5787,9 @@ struct gdn_replayssm_spec_kernel {
   const int* write_pos;
   const int* cache_base;
   const int8_t* is_flush;
+  int8_t* pending;
+  int* pending_len;
+  const bool write_pending_metadata;
   const int num_spec_decodes;
   const int num_k_heads;
   const int head_k_dim;
@@ -5738,6 +5825,9 @@ void gdn_replayssm_spec_launcher(
     const torch::Tensor& write_pos,
     const torch::Tensor& cache_base,
     const torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    const bool write_pending_metadata,
     const float scale,
     const bool use_qk_l2norm,
     const int null_block_id) {
@@ -5773,6 +5863,9 @@ void gdn_replayssm_spec_launcher(
         reinterpret_cast<const int*>(write_pos.data_ptr()),
         reinterpret_cast<const int*>(cache_base.data_ptr()),
         reinterpret_cast<const int8_t*>(is_flush.data_ptr()),
+        reinterpret_cast<int8_t*>(pending.data_ptr()),
+        reinterpret_cast<int*>(pending_len.data_ptr()),
+        write_pending_metadata,
         num_spec_decodes,
         q.size(2),
         q.size(3),
@@ -5809,6 +5902,9 @@ void gdn_replayssm_spec_cache_dispatch(
     const torch::Tensor& write_pos,
     const torch::Tensor& cache_base,
     const torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    const bool write_pending_metadata,
     const int max_cache_len,
     const float scale,
     const bool use_qk_l2norm,
@@ -5818,7 +5914,8 @@ void gdn_replayssm_spec_cache_dispatch(
                               cache_len_value>(                             \
       queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,  \
       k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,       \
-      cache_base, is_flush, scale, use_qk_l2norm, null_block_id)
+      cache_base, is_flush, pending, pending_len, write_pending_metadata,      \
+      scale, use_qk_l2norm, null_block_id)
 
   switch (max_cache_len) {
     case 2:
@@ -5826,6 +5923,9 @@ void gdn_replayssm_spec_cache_dispatch(
       break;
     case 4:
       REPLAY_CACHE_CASE(4);
+      break;
+    case 8:
+      REPLAY_CACHE_CASE(8);
       break;
     default:
       TORCH_CHECK(false, "Unsupported ReplaySSM cache length: ", max_cache_len);
@@ -5853,6 +5953,9 @@ void gdn_replayssm_spec_len_dispatch(
     const torch::Tensor& write_pos,
     const torch::Tensor& cache_base,
     const torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    const bool write_pending_metadata,
     const int max_cache_len,
     const int max_spec_len,
     const float scale,
@@ -5862,12 +5965,15 @@ void gdn_replayssm_spec_len_dispatch(
   gdn_replayssm_spec_cache_dispatch<T, StateT, k_bucket_size, spec_len_value>( \
       queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,    \
       k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,         \
-      cache_base, is_flush, max_cache_len, scale, use_qk_l2norm, null_block_id)
+      cache_base, is_flush, pending, pending_len, write_pending_metadata,       \
+      max_cache_len, scale, use_qk_l2norm, null_block_id)
 
   if (max_spec_len <= 1) {
     REPLAY_SPEC_CASE(1);
   } else if (max_spec_len <= 2) {
     REPLAY_SPEC_CASE(2);
+  } else if (max_spec_len <= 4) {
+    REPLAY_SPEC_CASE(4);
   } else {
     TORCH_CHECK(false, "Unsupported ReplaySSM max_spec_len: ", max_spec_len);
   }
@@ -5894,6 +6000,9 @@ void gdn_replayssm_spec_bucket_dispatch(
     const torch::Tensor& write_pos,
     const torch::Tensor& cache_base,
     const torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    const bool write_pending_metadata,
     const int max_cache_len,
     const int max_spec_len,
     const float scale,
@@ -5905,28 +6014,32 @@ void gdn_replayssm_spec_bucket_dispatch(
       gdn_replayssm_spec_len_dispatch<T, StateT, 1>(
           queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state,
           d_cache, k_cache, g_cache, query_start_loc, ssm_state_indices,
-          write_pos, cache_base, is_flush, max_cache_len, max_spec_len, scale,
+          write_pos, cache_base, is_flush, pending, pending_len,
+          write_pending_metadata, max_cache_len, max_spec_len, scale,
           use_qk_l2norm, null_block_id);
       break;
     case 2:
       gdn_replayssm_spec_len_dispatch<T, StateT, 2>(
           queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state,
           d_cache, k_cache, g_cache, query_start_loc, ssm_state_indices,
-          write_pos, cache_base, is_flush, max_cache_len, max_spec_len, scale,
+          write_pos, cache_base, is_flush, pending, pending_len,
+          write_pending_metadata, max_cache_len, max_spec_len, scale,
           use_qk_l2norm, null_block_id);
       break;
     case 4:
       gdn_replayssm_spec_len_dispatch<T, StateT, 4>(
           queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state,
           d_cache, k_cache, g_cache, query_start_loc, ssm_state_indices,
-          write_pos, cache_base, is_flush, max_cache_len, max_spec_len, scale,
+          write_pos, cache_base, is_flush, pending, pending_len,
+          write_pending_metadata, max_cache_len, max_spec_len, scale,
           use_qk_l2norm, null_block_id);
       break;
     case 8:
       gdn_replayssm_spec_len_dispatch<T, StateT, 8>(
           queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state,
           d_cache, k_cache, g_cache, query_start_loc, ssm_state_indices,
-          write_pos, cache_base, is_flush, max_cache_len, max_spec_len, scale,
+          write_pos, cache_base, is_flush, pending, pending_len,
+          write_pending_metadata, max_cache_len, max_spec_len, scale,
           use_qk_l2norm, null_block_id);
       break;
     default:
@@ -5955,6 +6068,9 @@ void gdn_replayssm_spec_decode(
     const torch::Tensor& write_pos,
     const torch::Tensor& cache_base,
     const torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    const bool write_pending_metadata,
     const int max_cache_len,
     const int max_spec_len,
     const float scale,
@@ -5964,26 +6080,307 @@ void gdn_replayssm_spec_decode(
     gdn_replayssm_spec_bucket_dispatch<T, float>(
         queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,
         k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,
-        cache_base, is_flush, max_cache_len, max_spec_len, scale,
-        use_qk_l2norm, null_block_id);
+        cache_base, is_flush, pending, pending_len, write_pending_metadata,
+        max_cache_len, max_spec_len, scale, use_qk_l2norm, null_block_id);
   } else if (checkpoint_state.scalar_type() == at::kBFloat16) {
     gdn_replayssm_spec_bucket_dispatch<T, sycl::ext::oneapi::bfloat16>(
         queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,
         k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,
-        cache_base, is_flush, max_cache_len, max_spec_len, scale,
-        use_qk_l2norm, null_block_id);
+        cache_base, is_flush, pending, pending_len, write_pending_metadata,
+        max_cache_len, max_spec_len, scale, use_qk_l2norm, null_block_id);
   } else if (checkpoint_state.scalar_type() == at::kHalf) {
     gdn_replayssm_spec_bucket_dispatch<T, sycl::half>(
         queue, out, q, k, v, a, b, A_log, dt_bias, checkpoint_state, d_cache,
         k_cache, g_cache, query_start_loc, ssm_state_indices, write_pos,
-        cache_base, is_flush, max_cache_len, max_spec_len, scale,
-        use_qk_l2norm, null_block_id);
+        cache_base, is_flush, pending, pending_len, write_pending_metadata,
+        max_cache_len, max_spec_len, scale, use_qk_l2norm, null_block_id);
   } else {
     TORCH_CHECK(
         false,
         "checkpoint_state dtype must be float32/float16/bfloat16, but got ",
         checkpoint_state.scalar_type());
   }
+}
+
+template <typename T>
+struct gdn_replayssm_copy_slots_kernel {
+  static constexpr int group_size = 256;
+
+  gdn_replayssm_copy_slots_kernel(
+      T* d_cache,
+      T* k_cache,
+      float* g_cache,
+      int* write_pos,
+      int* cache_base,
+      int8_t* is_flush,
+      int8_t* pending,
+      int* pending_len,
+      T* conv_pending,
+      const int64_t* src_indices,
+      const int64_t* dst_indices,
+      const int rows,
+      const int num_slots,
+      const int d_elems,
+      const int k_elems,
+      const int g_elems,
+      const int conv_elems,
+      const int total_elems,
+      const int null_block_id)
+      : d_cache(d_cache),
+        k_cache(k_cache),
+        g_cache(g_cache),
+        write_pos(write_pos),
+        cache_base(cache_base),
+        is_flush(is_flush),
+        pending(pending),
+        pending_len(pending_len),
+        conv_pending(conv_pending),
+        src_indices(src_indices),
+        dst_indices(dst_indices),
+        rows(rows),
+        num_slots(num_slots),
+        d_elems(d_elems),
+        k_elems(k_elems),
+        g_elems(g_elems),
+        conv_elems(conv_elems),
+        total_elems(total_elems),
+        null_block_id(null_block_id) {}
+
+  static inline sycl::nd_range<1> get_nd_range(
+      const int rows,
+      const int total_elems) {
+    const int row_elems = total_elems > 0 ? total_elems : 1;
+    const int total = rows * row_elems;
+    sycl::range<1> local(group_size);
+    sycl::range<1> global((total + group_size - 1) / group_size);
+    return sycl::nd_range<1>(global * local, local);
+  }
+
+  inline bool valid_slot(const int64_t slot) const {
+    return slot > static_cast<int64_t>(null_block_id) &&
+           slot < static_cast<int64_t>(num_slots);
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    const int linear = item.get_global_linear_id();
+    const int row_elems = total_elems > 0 ? total_elems : 1;
+    const int total = rows * row_elems;
+    if (linear >= total) {
+      return;
+    }
+
+    const int row = linear / row_elems;
+    const int offset = linear - row * row_elems;
+    const int64_t src64 = src_indices[row];
+    const int64_t dst64 = dst_indices[row];
+    if (!valid_slot(src64) || !valid_slot(dst64)) {
+      return;
+    }
+    const int src = static_cast<int>(src64);
+    const int dst = static_cast<int>(dst64);
+
+    if (offset == 0) {
+      write_pos[dst] = write_pos[src];
+      cache_base[dst] = cache_base[src];
+      is_flush[dst] = is_flush[src];
+      pending[dst] = pending[src];
+      pending_len[dst] = pending_len[src];
+    }
+
+    int local = offset;
+    if (local < d_elems) {
+      d_cache[static_cast<int64_t>(dst) * d_elems + local] =
+          d_cache[static_cast<int64_t>(src) * d_elems + local];
+      return;
+    }
+    local -= d_elems;
+    if (local < k_elems) {
+      k_cache[static_cast<int64_t>(dst) * k_elems + local] =
+          k_cache[static_cast<int64_t>(src) * k_elems + local];
+      return;
+    }
+    local -= k_elems;
+    if (local < g_elems) {
+      g_cache[static_cast<int64_t>(dst) * g_elems + local] =
+          g_cache[static_cast<int64_t>(src) * g_elems + local];
+      return;
+    }
+    local -= g_elems;
+    if (local < conv_elems) {
+      conv_pending[static_cast<int64_t>(dst) * conv_elems + local] =
+          conv_pending[static_cast<int64_t>(src) * conv_elems + local];
+    }
+  }
+
+ private:
+  T* d_cache;
+  T* k_cache;
+  float* g_cache;
+  int* write_pos;
+  int* cache_base;
+  int8_t* is_flush;
+  int8_t* pending;
+  int* pending_len;
+  T* conv_pending;
+  const int64_t* src_indices;
+  const int64_t* dst_indices;
+  const int rows;
+  const int num_slots;
+  const int d_elems;
+  const int k_elems;
+  const int g_elems;
+  const int conv_elems;
+  const int total_elems;
+  const int null_block_id;
+};
+
+struct gdn_replayssm_reset_slots_kernel {
+  static constexpr int group_size = 256;
+
+  gdn_replayssm_reset_slots_kernel(
+      int* write_pos,
+      int* cache_base,
+      int8_t* is_flush,
+      int8_t* pending,
+      int* pending_len,
+      const int64_t* state_indices,
+      const int rows,
+      const int num_slots,
+      const int init_flush,
+      const int null_block_id)
+      : write_pos(write_pos),
+        cache_base(cache_base),
+        is_flush(is_flush),
+        pending(pending),
+        pending_len(pending_len),
+        state_indices(state_indices),
+        rows(rows),
+        num_slots(num_slots),
+        init_flush(init_flush),
+        null_block_id(null_block_id) {}
+
+  static inline sycl::nd_range<1> get_nd_range(const int rows) {
+    sycl::range<1> local(group_size);
+    sycl::range<1> global((rows + group_size - 1) / group_size);
+    return sycl::nd_range<1>(global * local, local);
+  }
+
+  void operator()(sycl::nd_item<1> item) const {
+    const int row = item.get_global_linear_id();
+    if (row >= rows) {
+      return;
+    }
+    const int64_t slot64 = state_indices[row];
+    if (slot64 <= static_cast<int64_t>(null_block_id) ||
+        slot64 >= static_cast<int64_t>(num_slots)) {
+      return;
+    }
+    const int slot = static_cast<int>(slot64);
+    write_pos[slot] = 0;
+    cache_base[slot] = 0;
+    is_flush[slot] = static_cast<int8_t>(init_flush);
+    pending[slot] = static_cast<int8_t>(0);
+    pending_len[slot] = 0;
+  }
+
+ private:
+  int* write_pos;
+  int* cache_base;
+  int8_t* is_flush;
+  int8_t* pending;
+  int* pending_len;
+  const int64_t* state_indices;
+  const int rows;
+  const int num_slots;
+  const int init_flush;
+  const int null_block_id;
+};
+
+template <typename T>
+void gdn_replayssm_copy_slots(
+    sycl::queue& queue,
+    torch::Tensor& d_cache,
+    torch::Tensor& k_cache,
+    torch::Tensor& g_cache,
+    torch::Tensor& write_pos,
+    torch::Tensor& cache_base,
+    torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    torch::Tensor& conv_pending,
+    const torch::Tensor& src_indices,
+    const torch::Tensor& dst_indices,
+    const int null_block_id) {
+  using KERNEL = gdn_replayssm_copy_slots_kernel<T>;
+  const int rows = std::min(src_indices.numel(), dst_indices.numel());
+  if (rows <= 0) {
+    return;
+  }
+  const int d_elems =
+      static_cast<int>(d_cache.numel() / std::max<int64_t>(1, d_cache.size(0)));
+  const int k_elems =
+      static_cast<int>(k_cache.numel() / std::max<int64_t>(1, k_cache.size(0)));
+  const int g_elems =
+      static_cast<int>(g_cache.numel() / std::max<int64_t>(1, g_cache.size(0)));
+  const int conv_elems = static_cast<int>(
+      conv_pending.numel() / std::max<int64_t>(1, conv_pending.size(0)));
+  const int total_elems = d_elems + k_elems + g_elems + conv_elems;
+  auto range = KERNEL::get_nd_range(rows, total_elems);
+  queue.submit([&](sycl::handler& cgh) {
+    KERNEL task(
+        reinterpret_cast<T*>(d_cache.data_ptr()),
+        reinterpret_cast<T*>(k_cache.data_ptr()),
+        reinterpret_cast<float*>(g_cache.data_ptr()),
+        reinterpret_cast<int*>(write_pos.data_ptr()),
+        reinterpret_cast<int*>(cache_base.data_ptr()),
+        reinterpret_cast<int8_t*>(is_flush.data_ptr()),
+        reinterpret_cast<int8_t*>(pending.data_ptr()),
+        reinterpret_cast<int*>(pending_len.data_ptr()),
+        reinterpret_cast<T*>(conv_pending.data_ptr()),
+        reinterpret_cast<const int64_t*>(src_indices.data_ptr()),
+        reinterpret_cast<const int64_t*>(dst_indices.data_ptr()),
+        rows,
+        d_cache.size(0),
+        d_elems,
+        k_elems,
+        g_elems,
+        conv_elems,
+        total_elems,
+        null_block_id);
+    cgh.parallel_for(range, task);
+  });
+}
+
+inline void gdn_replayssm_reset_slots(
+    sycl::queue& queue,
+    torch::Tensor& write_pos,
+    torch::Tensor& cache_base,
+    torch::Tensor& is_flush,
+    torch::Tensor& pending,
+    torch::Tensor& pending_len,
+    const torch::Tensor& state_indices,
+    const int init_flush,
+    const int null_block_id) {
+  using KERNEL = gdn_replayssm_reset_slots_kernel;
+  const int rows = state_indices.numel();
+  if (rows <= 0) {
+    return;
+  }
+  auto range = KERNEL::get_nd_range(rows);
+  queue.submit([&](sycl::handler& cgh) {
+    KERNEL task(
+        reinterpret_cast<int*>(write_pos.data_ptr()),
+        reinterpret_cast<int*>(cache_base.data_ptr()),
+        reinterpret_cast<int8_t*>(is_flush.data_ptr()),
+        reinterpret_cast<int8_t*>(pending.data_ptr()),
+        reinterpret_cast<int*>(pending_len.data_ptr()),
+        reinterpret_cast<const int64_t*>(state_indices.data_ptr()),
+        rows,
+        write_pos.size(0),
+        init_flush,
+        null_block_id);
+    cgh.parallel_for(range, task);
+  });
 }
 
 template <typename T>
@@ -6049,19 +6446,26 @@ struct gdn_replayssm_commit_pending_kernel {
 
   inline int slot_for_row(const int row) const {
     const int64_t raw_slot = state_indices[row];
-    if (raw_slot < 0) {
+    if (raw_slot <= static_cast<int64_t>(null_block_id)) {
       return 0;
     }
     if (raw_slot >= static_cast<int64_t>(num_slots)) {
-      return num_slots - 1;
+      return 0;
     }
     return static_cast<int>(raw_slot);
   }
 
-  inline int accepted_for_row(const int row, const int slot) const {
-    const bool active =
-        state_indices[row] > static_cast<int64_t>(null_block_id) &&
-        pending[slot] != 0;
+  inline bool active_for_row(const int row, const int slot) const {
+    const int64_t raw_slot = state_indices[row];
+    return raw_slot > static_cast<int64_t>(null_block_id) &&
+           raw_slot < static_cast<int64_t>(num_slots) &&
+           pending[slot] != 0;
+  }
+
+  inline int accepted_for_row(
+      const int row,
+      const int slot,
+      const bool active) const {
     if (!active) {
       return 0;
     }
@@ -6087,7 +6491,11 @@ struct gdn_replayssm_commit_pending_kernel {
     const int row = linear / elems_per_row;
     const int elem = linear - row * elems_per_row;
     const int slot = slot_for_row(row);
-    const int accepted = accepted_for_row(row, slot);
+    const bool active = active_for_row(row, slot);
+    const int accepted = accepted_for_row(row, slot, active);
+    if (!active) {
+      return;
+    }
 
     if (conv_base_len > 0 && elem < conv_dim * conv_base_len) {
       const int state_pos = elem / conv_dim;
@@ -6100,16 +6508,16 @@ struct gdn_replayssm_commit_pending_kernel {
                            static_cast<int64_t>(source_pos) * conv_stride_2];
       } else {
         const int pending_pos = source_pos - conv_base_len;
-        value =
-            conv_pending[static_cast<int64_t>(slot) * pending_stride_0 +
-                         static_cast<int64_t>(pending_pos) * pending_stride_1 +
-                         static_cast<int64_t>(conv_elem) * pending_stride_2];
+        value = conv_pending[static_cast<int64_t>(slot) * pending_stride_0 +
+                             static_cast<int64_t>(pending_pos) * pending_stride_1 +
+                             static_cast<int64_t>(conv_elem) * pending_stride_2];
       }
       conv_state[static_cast<int64_t>(slot) * conv_stride_0 +
                  static_cast<int64_t>(conv_elem) * conv_stride_1 +
                  static_cast<int64_t>(state_pos) * conv_stride_2] = value;
     }
 
+    // Cursor update: run once per row on work item d==0.
     if (elem == 0) {
       const int old_wp = write_pos[slot];
       const int old_base = cache_base[slot];

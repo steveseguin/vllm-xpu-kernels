@@ -270,11 +270,25 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       torch::kXPU,
       &gdn_attention_indexed_decode);
   xpu_ops.def(
+      "gdn_attention_tree_indexed_decode(Tensor! core_attn_out, Tensor! z, "
+      "Tensor projected_states_qkvz, Tensor projected_states_ba,"
+      "int num_k_heads, int num_v_heads, int head_k_dim, int head_v_dim,"
+      "Tensor! conv_state, Tensor! ssm_state, Tensor conv_weights, Tensor? "
+      "conv_bias, str activation, Tensor A_log, Tensor dt_bias,"
+      "Tensor token_indices, Tensor state_indices, Tensor "
+      "source_state_indices, int num_decodes, int num_actual_tokens, int "
+      "tp_size, bool reorder_input) -> ()");
+  xpu_ops.impl(
+      "gdn_attention_tree_indexed_decode",
+      torch::kXPU,
+      &gdn_attention_tree_indexed_decode);
+  xpu_ops.def(
       "gdn_replayssm_spec_decode(Tensor! out, Tensor q, Tensor k, Tensor v, "
       "Tensor a, Tensor b, Tensor A_log, Tensor dt_bias, Tensor! "
       "checkpoint_state, Tensor! d_cache, Tensor! k_cache, Tensor! g_cache, "
       "Tensor query_start_loc, Tensor ssm_state_indices, Tensor write_pos, "
-      "Tensor cache_base, Tensor is_flush, int max_cache_len, int "
+      "Tensor cache_base, Tensor is_flush, Tensor! pending, Tensor! "
+      "pending_len, bool write_pending_metadata, int max_cache_len, int "
       "max_spec_len, float scale, bool use_qk_l2norm_in_kernel, int "
       "null_block_id) -> ()");
   xpu_ops.impl(
@@ -293,6 +307,23 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
       torch::kXPU,
       &gdn_replayssm_stage_conv);
   xpu_ops.def(
+      "gdn_replayssm_copy_slots(Tensor! d_cache, Tensor! k_cache, Tensor! "
+      "g_cache, Tensor! write_pos, Tensor! cache_base, Tensor! is_flush, "
+      "Tensor! pending, Tensor! pending_len, Tensor! conv_pending, Tensor "
+      "src_indices, Tensor dst_indices, int null_block_id) -> ()");
+  xpu_ops.impl(
+      "gdn_replayssm_copy_slots",
+      torch::kXPU,
+      &gdn_replayssm_copy_slots);
+  xpu_ops.def(
+      "gdn_replayssm_reset_slots(Tensor! write_pos, Tensor! cache_base, "
+      "Tensor! is_flush, Tensor! pending, Tensor! pending_len, Tensor "
+      "state_indices, int init_flush, int null_block_id) -> ()");
+  xpu_ops.impl(
+      "gdn_replayssm_reset_slots",
+      torch::kXPU,
+      &gdn_replayssm_reset_slots);
+  xpu_ops.def(
       "gdn_replayssm_commit_pending(Tensor! conv_state, Tensor! write_pos, "
       "Tensor! cache_base, Tensor! is_flush, Tensor! pending, Tensor "
       "pending_len, Tensor conv_pending, Tensor num_accepted_tokens, Tensor "
@@ -310,6 +341,18 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
 
   xpu_ops.def("is_pvc(int device_index) -> bool");
   xpu_ops.impl("is_pvc", &is_pvc);
+
+  xpu_ops.def(
+      "kv_cache_copy_slots(Tensor! kv_cache, Tensor source_slots, Tensor "
+      "destination_slots) -> ()");
+  xpu_ops.impl("kv_cache_copy_slots", torch::kXPU, &kv_cache_copy_slots);
+
+  xpu_ops.def(
+      "paged_tree_attention_xpu(Tensor! output, Tensor query, Tensor "
+      "key_cache, Tensor value_cache, Tensor block_table, Tensor seq_lens, "
+      "Tensor tree_bias, float scale) -> ()");
+  xpu_ops.impl(
+      "paged_tree_attention_xpu", torch::kXPU, &paged_tree_attention_xpu);
 
   // test only, will not use in vllm
   xpu_ops.def(
