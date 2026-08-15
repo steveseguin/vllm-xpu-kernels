@@ -1,7 +1,10 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include <sycl/sycl.hpp>
 #include <torch/all.h>
@@ -29,6 +32,145 @@ bool gdn_env_truthy(const char* name) {
     return static_cast<char>(std::tolower(c));
   });
   return value == "1" || value == "true" || value == "yes" || value == "on";
+}
+
+struct GdnSpecDecodeScratch {
+  c10::Device device{c10::DeviceType::CPU};
+  at::ScalarType dtype{at::kFloat};
+  int64_t num_spec_decodes{0};
+  int64_t total_spec_tokens{0};
+  int64_t conv_history_len{0};
+  int64_t conv_dim{0};
+  int64_t qkvz_dim{0};
+  int64_t ba_dim{0};
+  int64_t local_num_k_heads{0};
+  int64_t local_num_v_heads{0};
+  int64_t head_k_dim{0};
+  int64_t head_v_dim{0};
+
+  torch::Tensor accepted_state_indices;
+  torch::Tensor running_state_indices;
+  torch::Tensor base_conv_state;
+  torch::Tensor compact_qkvz;
+  torch::Tensor compact_ba;
+  torch::Tensor compact_z;
+  torch::Tensor has_initial_state;
+  torch::Tensor q;
+  torch::Tensor k;
+  torch::Tensor v;
+  torch::Tensor b;
+  torch::Tensor a;
+
+  bool matches(
+      const c10::Device& candidate_device,
+      const at::ScalarType candidate_dtype,
+      const int64_t candidate_num_spec_decodes,
+      const int64_t candidate_total_spec_tokens,
+      const int64_t candidate_conv_history_len,
+      const int64_t candidate_conv_dim,
+      const int64_t candidate_qkvz_dim,
+      const int64_t candidate_ba_dim,
+      const int64_t candidate_local_num_k_heads,
+      const int64_t candidate_local_num_v_heads,
+      const int64_t candidate_head_k_dim,
+      const int64_t candidate_head_v_dim) const {
+    return device == candidate_device && dtype == candidate_dtype &&
+           num_spec_decodes == candidate_num_spec_decodes &&
+           total_spec_tokens == candidate_total_spec_tokens &&
+           conv_history_len == candidate_conv_history_len &&
+           conv_dim == candidate_conv_dim && qkvz_dim == candidate_qkvz_dim &&
+           ba_dim == candidate_ba_dim &&
+           local_num_k_heads == candidate_local_num_k_heads &&
+           local_num_v_heads == candidate_local_num_v_heads &&
+           head_k_dim == candidate_head_k_dim &&
+           head_v_dim == candidate_head_v_dim;
+  }
+};
+
+GdnSpecDecodeScratch& get_gdn_spec_decode_scratch(
+    const c10::Device& device,
+    const at::ScalarType dtype,
+    const int64_t num_spec_decodes,
+    const int64_t total_spec_tokens,
+    const int64_t conv_history_len,
+    const int64_t conv_dim,
+    const int64_t qkvz_dim,
+    const int64_t ba_dim,
+    const int64_t local_num_k_heads,
+    const int64_t local_num_v_heads,
+    const int64_t head_k_dim,
+    const int64_t head_v_dim) {
+  // Process-lifetime ownership deliberately avoids freeing XPU tensors after
+  // the Level Zero runtime has begun static teardown.
+  static auto* mutex = new std::mutex();
+  static auto* cache =
+      new std::vector<std::unique_ptr<GdnSpecDecodeScratch>>();
+  std::lock_guard<std::mutex> lock(*mutex);
+  for (const auto& entry : *cache) {
+    if (entry->matches(
+            device,
+            dtype,
+            num_spec_decodes,
+            total_spec_tokens,
+            conv_history_len,
+            conv_dim,
+            qkvz_dim,
+            ba_dim,
+            local_num_k_heads,
+            local_num_v_heads,
+            head_k_dim,
+            head_v_dim)) {
+      return *entry;
+    }
+  }
+
+  auto options = torch::dtype(dtype).device(device).requires_grad(false);
+  auto int_options =
+      torch::dtype(at::kInt).device(device).requires_grad(false);
+  auto bool_options =
+      torch::dtype(at::kBool).device(device).requires_grad(false);
+  auto entry = std::make_unique<GdnSpecDecodeScratch>();
+  entry->device = device;
+  entry->dtype = dtype;
+  entry->num_spec_decodes = num_spec_decodes;
+  entry->total_spec_tokens = total_spec_tokens;
+  entry->conv_history_len = conv_history_len;
+  entry->conv_dim = conv_dim;
+  entry->qkvz_dim = qkvz_dim;
+  entry->ba_dim = ba_dim;
+  entry->local_num_k_heads = local_num_k_heads;
+  entry->local_num_v_heads = local_num_v_heads;
+  entry->head_k_dim = head_k_dim;
+  entry->head_v_dim = head_v_dim;
+  entry->accepted_state_indices = torch::empty({num_spec_decodes}, int_options);
+  entry->running_state_indices = torch::empty({num_spec_decodes}, int_options);
+  entry->base_conv_state =
+      torch::empty({num_spec_decodes, conv_history_len, conv_dim}, options);
+  entry->compact_qkvz = torch::empty({total_spec_tokens, qkvz_dim}, options);
+  entry->compact_ba = torch::empty({total_spec_tokens, ba_dim}, options);
+  entry->compact_z = torch::empty(
+      {total_spec_tokens, local_num_v_heads, head_v_dim}, options);
+  entry->has_initial_state = torch::ones({num_spec_decodes}, bool_options);
+  entry->q = torch::empty(
+      {total_spec_tokens, local_num_k_heads, head_k_dim}, options);
+  entry->k = torch::empty_like(entry->q);
+  entry->v = torch::empty(
+      {total_spec_tokens, local_num_v_heads, head_v_dim}, options);
+  entry->b = torch::empty({total_spec_tokens, local_num_v_heads}, options);
+  entry->a = torch::empty_like(entry->b);
+  TORCH_WARN(
+      "VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH allocated on ",
+      device,
+      ": requests=",
+      num_spec_decodes,
+      ", tokens=",
+      total_spec_tokens,
+      ", qkvz_dim=",
+      qkvz_dim,
+      ", ba_dim=",
+      ba_dim);
+  cache->push_back(std::move(entry));
+  return *cache->back();
 }
 
 }  // namespace
@@ -710,7 +852,7 @@ void gdn_attention_spec_decode(
   TORCH_CHECK(head_k_dim % 32 == 0);
 
   auto& queue = vllm::xpu::vllmGetQueue();
-  auto dtype = projected_states_qkvz.dtype();
+  auto dtype = projected_states_qkvz.scalar_type();
   auto device = projected_states_qkvz.device();
   gdn::ActMode act_mode;
 
@@ -726,42 +868,71 @@ void gdn_attention_spec_decode(
   const int64_t conv_history_len = conv_weights.size(1) - 1;
   const bool native_spec_prefix_base_state =
       gdn_env_truthy("VLLM_XPU_GDN_NATIVE_SPEC_PREFIX_BASE_STATE");
-  torch::Tensor accepted_state_indices = torch::empty(
-      {num_spec_decodes},
-      torch::dtype(at::kInt).device(device).requires_grad(false));
-  torch::Tensor running_state_indices = torch::empty(
-      {num_spec_decodes},
-      torch::dtype(at::kInt).device(device).requires_grad(false));
-  torch::Tensor base_conv_state = torch::empty(
-      {num_spec_decodes, conv_history_len, conv_weights.size(0)},
-      torch::dtype(dtype).device(device).requires_grad(false));
-  torch::Tensor compact_qkvz = torch::empty(
-      {total_spec_tokens, projected_states_qkvz.size(1)},
-      torch::dtype(dtype).device(device).requires_grad(false));
-  torch::Tensor compact_ba = torch::empty(
-      {total_spec_tokens, projected_states_ba.size(1)},
-      torch::dtype(dtype).device(device).requires_grad(false));
-  torch::Tensor compact_z = torch::empty(
-      {total_spec_tokens, local_num_v_heads, head_v_dim},
-      torch::dtype(dtype).device(device).requires_grad(false));
-  torch::Tensor has_initial_state = torch::ones(
-      {num_spec_decodes},
-      torch::dtype(at::kBool).device(device).requires_grad(false));
-  torch::Tensor q = torch::empty(
-      {total_spec_tokens, local_num_k_heads, head_k_dim},
-      torch::dtype(dtype).device(device).requires_grad(false));
-  torch::Tensor k = torch::empty(
-      {total_spec_tokens, local_num_k_heads, head_k_dim},
-      torch::dtype(dtype).device(device).requires_grad(false));
-  torch::Tensor v = torch::empty(
-      {total_spec_tokens, local_num_v_heads, head_v_dim},
-      torch::dtype(dtype).device(device).requires_grad(false));
-  torch::Tensor b = torch::empty(
-      {total_spec_tokens, local_num_v_heads},
-      torch::dtype(dtype).device(device).requires_grad(false));
-  torch::Tensor a = torch::empty(
-      {total_spec_tokens, local_num_v_heads},
-      torch::dtype(dtype).device(device).requires_grad(false));
+  torch::Tensor accepted_state_indices;
+  torch::Tensor running_state_indices;
+  torch::Tensor base_conv_state;
+  torch::Tensor compact_qkvz;
+  torch::Tensor compact_ba;
+  torch::Tensor compact_z;
+  torch::Tensor has_initial_state;
+  torch::Tensor q;
+  torch::Tensor k;
+  torch::Tensor v;
+  torch::Tensor b;
+  torch::Tensor a;
+  if (gdn_env_truthy("VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH")) {
+    auto& scratch = get_gdn_spec_decode_scratch(
+        device,
+        dtype,
+        num_spec_decodes,
+        total_spec_tokens,
+        conv_history_len,
+        conv_weights.size(0),
+        projected_states_qkvz.size(1),
+        projected_states_ba.size(1),
+        local_num_k_heads,
+        local_num_v_heads,
+        head_k_dim,
+        head_v_dim);
+    accepted_state_indices = scratch.accepted_state_indices;
+    running_state_indices = scratch.running_state_indices;
+    base_conv_state = scratch.base_conv_state;
+    compact_qkvz = scratch.compact_qkvz;
+    compact_ba = scratch.compact_ba;
+    compact_z = scratch.compact_z;
+    has_initial_state = scratch.has_initial_state;
+    q = scratch.q;
+    k = scratch.k;
+    v = scratch.v;
+    b = scratch.b;
+    a = scratch.a;
+  } else {
+    auto options = torch::dtype(dtype).device(device).requires_grad(false);
+    accepted_state_indices = torch::empty(
+        {num_spec_decodes},
+        torch::dtype(at::kInt).device(device).requires_grad(false));
+    running_state_indices = torch::empty(
+        {num_spec_decodes},
+        torch::dtype(at::kInt).device(device).requires_grad(false));
+    base_conv_state = torch::empty(
+        {num_spec_decodes, conv_history_len, conv_weights.size(0)}, options);
+    compact_qkvz =
+        torch::empty({total_spec_tokens, projected_states_qkvz.size(1)}, options);
+    compact_ba =
+        torch::empty({total_spec_tokens, projected_states_ba.size(1)}, options);
+    compact_z = torch::empty(
+        {total_spec_tokens, local_num_v_heads, head_v_dim}, options);
+    has_initial_state = torch::ones(
+        {num_spec_decodes},
+        torch::dtype(at::kBool).device(device).requires_grad(false));
+    q = torch::empty(
+        {total_spec_tokens, local_num_k_heads, head_k_dim}, options);
+    k = torch::empty_like(q);
+    v = torch::empty(
+        {total_spec_tokens, local_num_v_heads, head_v_dim}, options);
+    b = torch::empty({total_spec_tokens, local_num_v_heads}, options);
+    a = torch::empty_like(b);
+  }
 
 #define SPEC_LAUNCHER(scalar_t)                                           \
   do {                                                                    \
