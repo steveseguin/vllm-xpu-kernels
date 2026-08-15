@@ -35,6 +35,7 @@ bool gdn_env_truthy(const char* name) {
 }
 
 struct GdnSpecDecodeScratch {
+  const void* owner_key{nullptr};
   c10::Device device{c10::DeviceType::CPU};
   at::ScalarType dtype{at::kFloat};
   int64_t num_spec_decodes{0};
@@ -62,6 +63,7 @@ struct GdnSpecDecodeScratch {
   torch::Tensor a;
 
   bool matches(
+      const void* candidate_owner_key,
       const c10::Device& candidate_device,
       const at::ScalarType candidate_dtype,
       const int64_t candidate_num_spec_decodes,
@@ -74,7 +76,8 @@ struct GdnSpecDecodeScratch {
       const int64_t candidate_local_num_v_heads,
       const int64_t candidate_head_k_dim,
       const int64_t candidate_head_v_dim) const {
-    return device == candidate_device && dtype == candidate_dtype &&
+    return owner_key == candidate_owner_key && device == candidate_device &&
+           dtype == candidate_dtype &&
            num_spec_decodes == candidate_num_spec_decodes &&
            total_spec_tokens == candidate_total_spec_tokens &&
            conv_history_len == candidate_conv_history_len &&
@@ -88,6 +91,7 @@ struct GdnSpecDecodeScratch {
 };
 
 GdnSpecDecodeScratch& get_gdn_spec_decode_scratch(
+    const void* owner_key,
     const c10::Device& device,
     const at::ScalarType dtype,
     const int64_t num_spec_decodes,
@@ -108,6 +112,7 @@ GdnSpecDecodeScratch& get_gdn_spec_decode_scratch(
   std::lock_guard<std::mutex> lock(*mutex);
   for (const auto& entry : *cache) {
     if (entry->matches(
+            owner_key,
             device,
             dtype,
             num_spec_decodes,
@@ -130,6 +135,7 @@ GdnSpecDecodeScratch& get_gdn_spec_decode_scratch(
   auto bool_options =
       torch::dtype(at::kBool).device(device).requires_grad(false);
   auto entry = std::make_unique<GdnSpecDecodeScratch>();
+  entry->owner_key = owner_key;
   entry->device = device;
   entry->dtype = dtype;
   entry->num_spec_decodes = num_spec_decodes;
@@ -163,6 +169,8 @@ GdnSpecDecodeScratch& get_gdn_spec_decode_scratch(
       device,
       ": requests=",
       num_spec_decodes,
+      ", owner=",
+      owner_key,
       ", tokens=",
       total_spec_tokens,
       ", qkvz_dim=",
@@ -882,6 +890,7 @@ void gdn_attention_spec_decode(
   torch::Tensor a;
   if (gdn_env_truthy("VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH")) {
     auto& scratch = get_gdn_spec_decode_scratch(
+        conv_weights.data_ptr(),
         device,
         dtype,
         num_spec_decodes,
