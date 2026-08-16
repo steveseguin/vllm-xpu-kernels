@@ -61,6 +61,8 @@ struct GdnSpecDecodeScratch {
   torch::Tensor v;
   torch::Tensor b;
   torch::Tensor a;
+  torch::Tensor exact_core;
+  torch::Tensor exact_query_start_loc;
 
   bool matches(
       const void* candidate_owner_key,
@@ -164,6 +166,8 @@ GdnSpecDecodeScratch& get_gdn_spec_decode_scratch(
       {total_spec_tokens, local_num_v_heads, head_v_dim}, options);
   entry->b = torch::empty({total_spec_tokens, local_num_v_heads}, options);
   entry->a = torch::empty_like(entry->b);
+  entry->exact_core = torch::empty_like(entry->compact_z);
+  entry->exact_query_start_loc = torch::arange(2, int_options);
   TORCH_WARN(
       "VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH allocated on ",
       device,
@@ -876,6 +880,33 @@ void gdn_attention_spec_decode(
   const int64_t conv_history_len = conv_weights.size(1) - 1;
   const bool native_spec_prefix_base_state =
       gdn_env_truthy("VLLM_XPU_GDN_NATIVE_SPEC_PREFIX_BASE_STATE");
+  const bool native_spec_recurrent_serial_exact =
+      gdn_env_truthy("VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT");
+  const bool persistent_scratch =
+      gdn_env_truthy("VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH");
+  if (native_spec_recurrent_serial_exact) {
+    TORCH_CHECK(
+        persistent_scratch,
+        "VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT requires "
+        "VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH=1");
+    TORCH_CHECK(
+        !native_spec_prefix_base_state,
+        "exact recurrent proof currently requires "
+        "VLLM_XPU_GDN_NATIVE_SPEC_PREFIX_BASE_STATE=0");
+    TORCH_CHECK(
+        num_spec_decodes == 1 && total_spec_tokens == 4 &&
+            spec_state_indices_tensor.size(1) == 4,
+        "exact recurrent proof requires one request with four verifier rows "
+        "and four state columns");
+    TORCH_CHECK(
+        queue.has_property<sycl::property::queue::in_order>(),
+        "exact recurrent proof requires an in-order XPU queue");
+    static std::once_flag exact_recurrent_marker_once;
+    std::call_once(exact_recurrent_marker_once, [] {
+      TORCH_WARN(
+          "VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT reached");
+    });
+  }
   torch::Tensor accepted_state_indices;
   torch::Tensor running_state_indices;
   torch::Tensor base_conv_state;
@@ -888,7 +919,9 @@ void gdn_attention_spec_decode(
   torch::Tensor v;
   torch::Tensor b;
   torch::Tensor a;
-  if (gdn_env_truthy("VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH")) {
+  torch::Tensor exact_core;
+  torch::Tensor exact_query_start_loc;
+  if (persistent_scratch) {
     auto& scratch = get_gdn_spec_decode_scratch(
         conv_weights.data_ptr(),
         device,
@@ -915,6 +948,8 @@ void gdn_attention_spec_decode(
     v = scratch.v;
     b = scratch.b;
     a = scratch.a;
+    exact_core = scratch.exact_core;
+    exact_query_start_loc = scratch.exact_query_start_loc;
   } else {
     auto options = torch::dtype(dtype).device(device).requires_grad(false);
     accepted_state_indices = torch::empty(
@@ -1026,24 +1061,76 @@ void gdn_attention_spec_decode(
           base_conv_state,                                                \
           running_state_indices);                                         \
     }                                                                     \
-    gdn::spec_decode::gated_delta_rule_spec<scalar_t>(                    \
-        queue,                                                            \
-        core_attn_out,                                                    \
-        q,                                                                \
-        k,                                                                \
-        v,                                                                \
-        b,                                                                \
-        a,                                                                \
-        A_log,                                                            \
-        dt_bias,                                                          \
-        ssm_state,                                                        \
-        spec_token_indices,                                               \
-        spec_query_start_loc,                                             \
-        spec_state_indices_tensor,                                        \
-        std::nullopt,                                                     \
-        num_spec_decodes,                                                 \
-        num_actual_tokens,                                                \
-        native_spec_prefix_base_state);                                   \
+    if (native_spec_recurrent_serial_exact) {                             \
+      for (int64_t spec_pos = 0; spec_pos < 4; ++spec_pos) {             \
+        gdn::spec_decode::select_state_column(                            \
+            queue,                                                        \
+            running_state_indices,                                       \
+            spec_state_indices_tensor,                                    \
+            spec_pos,                                                     \
+            1);                                                           \
+        if (spec_pos > 0) {                                               \
+          gdn::spec_decode::select_state_column(                          \
+              queue,                                                      \
+              accepted_state_indices,                                    \
+              spec_state_indices_tensor,                                  \
+              spec_pos - 1,                                               \
+              1);                                                         \
+          gdn::spec_decode::copy_ssm_rows_dispatch(                       \
+              queue,                                                      \
+              ssm_state,                                                  \
+              running_state_indices,                                     \
+              accepted_state_indices);                                   \
+        }                                                                 \
+        auto core_step = exact_core.narrow(0, spec_pos, 1);              \
+        auto q_step = q.narrow(0, spec_pos, 1);                          \
+        auto k_step = k.narrow(0, spec_pos, 1);                          \
+        auto v_step = v.narrow(0, spec_pos, 1);                          \
+        auto b_step = b.narrow(0, spec_pos, 1);                          \
+        auto a_step = a.narrow(0, spec_pos, 1);                          \
+        gdn::gated_delta_rule(                                            \
+            queue,                                                        \
+            core_step,                                                    \
+            q_step,                                                       \
+            k_step,                                                       \
+            v_step,                                                       \
+            b_step,                                                       \
+            a_step,                                                       \
+            A_log,                                                        \
+            dt_bias,                                                      \
+            ssm_state,                                                    \
+            exact_query_start_loc,                                       \
+            running_state_indices,                                       \
+            std::nullopt,                                                 \
+            0,                                                            \
+            1);                                                           \
+      }                                                                   \
+      gdn::spec_decode::scatter_z<scalar_t>(                              \
+          queue,                                                          \
+          core_attn_out,                                                  \
+          exact_core,                                                     \
+          spec_token_indices,                                             \
+          num_actual_tokens);                                             \
+    } else {                                                              \
+      gdn::spec_decode::gated_delta_rule_spec<scalar_t>(                  \
+          queue,                                                          \
+          core_attn_out,                                                  \
+          q,                                                              \
+          k,                                                              \
+          v,                                                              \
+          b,                                                              \
+          a,                                                              \
+          A_log,                                                          \
+          dt_bias,                                                        \
+          ssm_state,                                                      \
+          spec_token_indices,                                             \
+          spec_query_start_loc,                                           \
+          spec_state_indices_tensor,                                      \
+          std::nullopt,                                                   \
+          num_spec_decodes,                                               \
+          num_actual_tokens,                                              \
+          native_spec_prefix_base_state);                                 \
+    }                                                                     \
   } while (0)
 
   if (dtype == at::kBFloat16) {
