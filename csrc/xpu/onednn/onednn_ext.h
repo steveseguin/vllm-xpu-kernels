@@ -689,7 +689,8 @@ class primitive_ext : public primitive {
       const stream& astream,
       const engine& aengine,
       std::vector<std::pair<int, void*>>&& handles,
-      int slot_off = 2) {
+      int slot_off = 2,
+      std::vector<sycl::event> deps = {}) {
     auto off = slot_off;
     for (const auto& p : handles) {
       auto& m_arg = mem_arg_cache[off];
@@ -704,7 +705,6 @@ class primitive_ext : public primitive {
     }
 
     sycl::event return_event;
-    std::vector<sycl::event> deps{};
     error::wrap_c_api(
         dnnl_sycl_interop_primitive_execute(
             this->get(), astream.get(), off, c_args, &deps, &return_event),

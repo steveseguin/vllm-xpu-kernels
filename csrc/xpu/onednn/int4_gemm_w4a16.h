@@ -19,7 +19,8 @@ static inline void dnnl_matmul_w4a16_int4(
     const std::optional<torch::Tensor>& bias,
     const torch::Tensor& scale,  // [k/group_size, n]
     const torch::Tensor& zp,     // [k/group_size, n/8]
-    int64_t group_size) {
+    int64_t group_size,
+    bool input_dependency) {
   auto src_sz = mat1.sizes();
   auto o_sz = result.sizes();
 
@@ -160,8 +161,14 @@ static inline void dnnl_matmul_w4a16_int4(
   arg_handles.emplace_back(DNNL_ARG_SCRATCHPAD, scratchpad_tensor.data_ptr());
 
   auto& strm = GpuStreamManager::Instance().get_stream();
+  std::vector<sycl::event> deps;
+  if (input_dependency) {
+    auto& queue = c10::xpu::getCurrentXPUStream().queue();
+    deps.emplace_back(queue.ext_oneapi_submit_barrier());
+    TORCH_WARN_ONCE("VLLM_XPU_ONEDNN_INT4_INPUT_DEPENDENCY reached");
+  }
   auto done = matmul_ext.execute(
-      strm, engine, std::move(arg_handles), arg_off);
+      strm, engine, std::move(arg_handles), arg_off, std::move(deps));
   if (const char* barrier = std::getenv(
           "VLLM_XPU_ONEDNN_INT4_COMPLETION_BARRIER");
       barrier != nullptr && std::string_view(barrier) == "1") {

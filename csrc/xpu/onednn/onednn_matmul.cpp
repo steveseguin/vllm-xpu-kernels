@@ -204,7 +204,8 @@ torch::Tensor int4_gemm_w4a16(
     const torch::Tensor& B_scale,  // [k/group_size, n]
     const torch::Tensor& B_zp,     // [k/group_size, n/8]
     int64_t group_size,
-    const std::optional<torch::Tensor>& g_idx) {
+    const std::optional<torch::Tensor>& g_idx,
+    bool input_dependency) {
   const at::DeviceGuard device_guard(A_.device());
 
   TORCH_CHECK(
@@ -214,7 +215,8 @@ torch::Tensor int4_gemm_w4a16(
   auto A = g_idx.has_value() ? A_.index_select(-1, g_idx.value()) : A_;
   torch::Tensor result = check_and_create_output_tensor(A, B, A.scalar_type());
 
-  oneDNN::dnnl_matmul_w4a16_int4(result, A, B, bias, B_scale, B_zp, group_size);
+  oneDNN::dnnl_matmul_w4a16_int4(
+      result, A, B, bias, B_scale, B_zp, group_size, input_dependency);
   return result;
 }
 
