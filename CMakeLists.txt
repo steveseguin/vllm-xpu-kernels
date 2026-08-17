@@ -49,6 +49,17 @@ set(TORCH_SUPPORTED_VERSION_XPU "2.11.0")
 set(BUILD_SYCL_TLA_KERNELS
     ON
     CACHE BOOL "Build SYCL-TLA based kernels for XPU")
+
+# oneDNN moved from a Git submodule to FetchContent upstream.  Keep the
+# upstream revision explicit so local XPU-only builds do not depend on an
+# empty inherited CMake cache entry after merging that build-system change.
+set(ONEDNN_GIT_REPO
+    "https://github.com/uxlfoundation/oneDNN.git"
+    CACHE STRING "oneDNN git repository URL")
+set(ONEDNN_GIT_TAG
+    "80afa71049cd69a3df32adcccb623b12cd7baa22"
+    CACHE STRING "oneDNN git commit hash or tag")
+
 # ARCHITECTURE OPTIONS
 option(VLLM_XPU_ENABLE_XE2 "Enable XE2 architecture kernels" ON)
 option(VLLM_XPU_ENABLE_XE_DEFAULT "Enable XE Default architecture kernels" ON)
@@ -69,6 +80,8 @@ option(XPUMEM_ALLOCATOR_ENABLED "Build xpumem_allocator extension" ON)
 
 message(STATUS "")
 message(STATUS "Kernel build configuration:")
+message(STATUS "  ONEDNN_GIT_REPO              = ${ONEDNN_GIT_REPO}")
+message(STATUS "  ONEDNN_GIT_TAG               = ${ONEDNN_GIT_TAG}")
 message(STATUS "  BUILD_SYCL_TLA_KERNELS       = ${BUILD_SYCL_TLA_KERNELS}")
 message(STATUS "  VLLM_XPU_ENABLE_XE2          = ${VLLM_XPU_ENABLE_XE2}")
 message(STATUS "  VLLM_XPU_ENABLE_XE_DEFAULT   = ${VLLM_XPU_ENABLE_XE_DEFAULT}")
