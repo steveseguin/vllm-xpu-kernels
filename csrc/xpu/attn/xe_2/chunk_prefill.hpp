@@ -227,8 +227,9 @@ struct KernelLauncher {
         syclex::sub_group_size<cute::intel::sg_size>, intelex::grf_size<256>};
     compat::experimental::launch_policy policy{
         sycl_grid, sycl_block, launch_props, kernel_props};
-    compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(
+    auto done = compat::experimental::launch<cutlass::device_kernel<FMHAKernel>>(
         policy, queue, params);
+    queue.ext_oneapi_submit_barrier({done});
   }
 };
 
