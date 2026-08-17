@@ -1,5 +1,8 @@
 #pragma once
 
+#include <cstdlib>
+#include <string_view>
+
 #include <c10/xpu/XPUStream.h>
 #include <dnnl.hpp>
 #include <torch/torch.h>
@@ -157,6 +160,18 @@ static inline void dnnl_matmul_w4a16_int4(
   arg_handles.emplace_back(DNNL_ARG_SCRATCHPAD, scratchpad_tensor.data_ptr());
 
   auto& strm = GpuStreamManager::Instance().get_stream();
-  matmul_ext.execute(strm, engine, std::move(arg_handles), arg_off);
+  auto done = matmul_ext.execute(
+      strm, engine, std::move(arg_handles), arg_off);
+  if (const char* barrier = std::getenv(
+          "VLLM_XPU_ONEDNN_INT4_COMPLETION_BARRIER");
+      barrier != nullptr && std::string_view(barrier) == "1") {
+    // oneDNN returns the primitive's actual SYCL completion event.  Publish
+    // that event onto PyTorch's current stream before a TP collective can
+    // consume the output on oneCCL's stream.  This is an asynchronous device
+    // dependency; it does not host-wait the GEMM.
+    auto& queue = c10::xpu::getCurrentXPUStream().queue();
+    queue.ext_oneapi_submit_barrier({done});
+    TORCH_WARN_ONCE("VLLM_XPU_ONEDNN_INT4_COMPLETION_BARRIER reached");
+  }
 }
 }  // namespace oneDNN

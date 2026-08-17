@@ -186,6 +186,17 @@ static inline void dnnl_matmul_w8a8_int8(
   arg_handles.emplace_back(DNNL_ARG_SCRATCHPAD, scratchpad_tensor.data_ptr());
 
   auto& strm = GpuStreamManager::Instance().get_stream();
-  matmul_ext.execute(strm, engine, std::move(arg_handles), arg_off);
+  auto done =
+      matmul_ext.execute(strm, engine, std::move(arg_handles), arg_off);
+  if (const char* barrier = std::getenv(
+          "VLLM_XPU_ONEDNN_INT8_COMPLETION_BARRIER");
+      barrier != nullptr && barrier[0] == '1' && barrier[1] == '\0') {
+    // Publish the oneDNN completion event onto PyTorch's current stream before
+    // a TP all-gather consumes the local LM-head logits on oneCCL's stream.
+    // This is an asynchronous device dependency, not a host wait.
+    auto& queue = c10::xpu::getCurrentXPUStream().queue();
+    queue.ext_oneapi_submit_barrier({done});
+    TORCH_WARN_ONCE("VLLM_XPU_ONEDNN_INT8_COMPLETION_BARRIER reached");
+  }
 }
 }  // namespace oneDNN

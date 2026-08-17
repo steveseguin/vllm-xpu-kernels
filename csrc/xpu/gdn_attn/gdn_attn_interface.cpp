@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 #include <memory>
@@ -32,6 +33,57 @@ bool gdn_env_truthy(const char* name) {
     return static_cast<char>(std::tolower(c));
   });
   return value == "1" || value == "true" || value == "yes" || value == "on";
+}
+
+template <typename T>
+void trace_conv_publish_once(
+    sycl::queue& queue,
+    const torch::Tensor& conv_state,
+    const torch::Tensor& state_indices) {
+  if (!gdn_env_truthy("VLLM_XPU_GDN_TRACE_CONV_PUBLISH_ONCE")) {
+    return;
+  }
+  static std::once_flag trace_once;
+  std::call_once(trace_once, [&] {
+    TORCH_CHECK(state_indices.size(0) >= 1 && state_indices.size(1) >= 4);
+    std::array<int, 4> slots{};
+    const auto* state_ptr = reinterpret_cast<const int*>(state_indices.data_ptr());
+    for (int col = 0; col < 4; ++col) {
+      queue
+          .memcpy(
+              &slots[col],
+              state_ptr + col * state_indices.stride(1),
+              sizeof(int))
+          .wait_and_throw();
+    }
+
+    const auto* conv_ptr = reinterpret_cast<const T*>(conv_state.data_ptr());
+    for (int col = 0; col < 4; ++col) {
+      std::array<T, 3> history{};
+      for (int pos = 0; pos < 3; ++pos) {
+        queue
+            .memcpy(
+                &history[pos],
+                conv_ptr + static_cast<int64_t>(slots[col]) *
+                               conv_state.stride(0) +
+                    static_cast<int64_t>(pos) * conv_state.stride(1),
+                sizeof(T))
+            .wait_and_throw();
+      }
+      TORCH_WARN(
+          "VLLM_XPU_GDN_TRACE_CONV_PUBLISH_ONCE col=",
+          col,
+          " slot=",
+          slots[col],
+          " channel0_history=[",
+          static_cast<float>(history[0]),
+          ",",
+          static_cast<float>(history[1]),
+          ",",
+          static_cast<float>(history[2]),
+          "]");
+    }
+  });
 }
 
 struct GdnSpecDecodeScratch {
@@ -882,6 +934,8 @@ void gdn_attention_spec_decode(
       gdn_env_truthy("VLLM_XPU_GDN_NATIVE_SPEC_PREFIX_BASE_STATE");
   const bool native_spec_recurrent_serial_exact =
       gdn_env_truthy("VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT");
+  const bool native_spec_completion_barrier =
+      gdn_env_truthy("VLLM_XPU_GDN_NATIVE_SPEC_COMPLETION_BARRIER");
   const bool persistent_scratch =
       gdn_env_truthy("VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH");
   if (native_spec_recurrent_serial_exact) {
@@ -987,12 +1041,22 @@ void gdn_attention_spec_decode(
         num_accepted_tokens,                                              \
         num_spec_decodes,                                                 \
         native_spec_prefix_base_state);                                   \
-    gdn::spec_decode::select_state_column(                                \
-        queue,                                                            \
-        running_state_indices,                                            \
-        spec_state_indices_tensor,                                        \
-        0,                                                                \
-        num_spec_decodes);                                                \
+    if (native_spec_recurrent_serial_exact) {                             \
+      /* Exact mode is hard-gated to one request.  A one-element column   \
+       * view is already the cache-index vector expected by the ordinary  \
+       * recurrent kernel, so avoid a device select kernel here. */       \
+      running_state_indices =                                             \
+          spec_state_indices_tensor                                      \
+              .narrow(0, 0, num_spec_decodes)                            \
+              .select(1, 0);                                             \
+    } else {                                                              \
+      gdn::spec_decode::select_state_column(                              \
+          queue,                                                          \
+          running_state_indices,                                         \
+          spec_state_indices_tensor,                                     \
+          0,                                                              \
+          num_spec_decodes);                                              \
+    }                                                                     \
     gdn::spec_decode::copy_conv_base_from_indices<scalar_t>(              \
         queue,                                                            \
         base_conv_state,                                                  \
@@ -1037,23 +1101,47 @@ void gdn_attention_spec_decode(
         reorder_input);                                                   \
     gdn::spec_decode::scatter_z<scalar_t>(                                \
         queue, z, compact_z, spec_token_indices, num_actual_tokens);       \
-    gdn::spec_decode::store_conv_states_exact<scalar_t>(                  \
-        queue,                                                            \
-        conv_state,                                                       \
-        base_conv_state,                                                  \
-        projected_states_qkvz,                                            \
-        spec_token_indices,                                               \
-        spec_query_start_loc,                                             \
-        spec_state_indices_tensor,                                        \
-        num_spec_decodes,                                                 \
-        spec_state_indices_tensor.size(1),                                \
-        num_actual_tokens,                                                \
-        local_num_k_heads,                                                \
-        head_k_dim,                                                       \
-        local_num_v_heads,                                                \
-        head_v_dim,                                                       \
-        reorder_input,                                                    \
-        native_spec_prefix_base_state);                                   \
+    if (native_spec_recurrent_serial_exact) {                             \
+      /* The exact proof mode is deliberately non-prefix-base.  Use the    \
+       * established token-indexed publisher here: unlike the newer 3-D   \
+       * prefix-capable publisher, it covers all four verifier rows when  \
+       * the physical convolution cache includes speculative padding. */  \
+      gdn::spec_decode::store_conv_states<scalar_t>(                      \
+          queue,                                                          \
+          conv_state,                                                     \
+          base_conv_state,                                                \
+          projected_states_qkvz,                                          \
+          spec_token_indices,                                             \
+          spec_query_start_loc,                                           \
+          spec_state_indices_tensor,                                      \
+          num_spec_decodes,                                               \
+          num_actual_tokens,                                              \
+          local_num_k_heads,                                              \
+          head_k_dim,                                                     \
+          local_num_v_heads,                                              \
+          head_v_dim,                                                     \
+          reorder_input);                                                 \
+      trace_conv_publish_once<scalar_t>(                                  \
+          queue, conv_state, spec_state_indices_tensor);                  \
+    } else {                                                              \
+      gdn::spec_decode::store_conv_states_exact<scalar_t>(                \
+          queue,                                                          \
+          conv_state,                                                     \
+          base_conv_state,                                                \
+          projected_states_qkvz,                                          \
+          spec_token_indices,                                             \
+          spec_query_start_loc,                                           \
+          spec_state_indices_tensor,                                      \
+          num_spec_decodes,                                               \
+          spec_state_indices_tensor.size(1),                              \
+          num_actual_tokens,                                              \
+          local_num_k_heads,                                              \
+          head_k_dim,                                                     \
+          local_num_v_heads,                                              \
+          head_v_dim,                                                     \
+          reorder_input,                                                  \
+          native_spec_prefix_base_state);                                 \
+    }                                                                     \
     if (native_spec_prefix_base_state) {                                  \
       gdn::spec_decode::copy_conv_rows_to_indices<scalar_t>(              \
           queue,                                                          \
@@ -1063,24 +1151,16 @@ void gdn_attention_spec_decode(
     }                                                                     \
     if (native_spec_recurrent_serial_exact) {                             \
       for (int64_t spec_pos = 0; spec_pos < 4; ++spec_pos) {             \
-        gdn::spec_decode::select_state_column(                            \
-            queue,                                                        \
-            running_state_indices,                                       \
-            spec_state_indices_tensor,                                    \
-            spec_pos,                                                     \
-            1);                                                           \
+        auto current_state_indices =                                     \
+            spec_state_indices_tensor                                    \
+                .narrow(0, 0, num_spec_decodes)                          \
+                .select(1, spec_pos);                                     \
+        auto source_state_indices = current_state_indices;               \
         if (spec_pos > 0) {                                               \
-          gdn::spec_decode::select_state_column(                          \
-              queue,                                                      \
-              accepted_state_indices,                                    \
-              spec_state_indices_tensor,                                  \
-              spec_pos - 1,                                               \
-              1);                                                         \
-          gdn::spec_decode::copy_ssm_rows_dispatch(                       \
-              queue,                                                      \
-              ssm_state,                                                  \
-              running_state_indices,                                     \
-              accepted_state_indices);                                   \
+          source_state_indices =                                         \
+              spec_state_indices_tensor                                  \
+                  .narrow(0, 0, num_spec_decodes)                        \
+                  .select(1, spec_pos - 1);                               \
         }                                                                 \
         auto core_step = exact_core.narrow(0, spec_pos, 1);              \
         auto q_step = q.narrow(0, spec_pos, 1);                          \
@@ -1100,10 +1180,12 @@ void gdn_attention_spec_decode(
             dt_bias,                                                      \
             ssm_state,                                                    \
             exact_query_start_loc,                                       \
-            running_state_indices,                                       \
+            current_state_indices,                                       \
             std::nullopt,                                                 \
             0,                                                            \
-            1);                                                           \
+            1,                                                            \
+            true,                                                         \
+            source_state_indices);                                        \
       }                                                                   \
       gdn::spec_decode::scatter_z<scalar_t>(                              \
           queue,                                                          \
@@ -1144,6 +1226,21 @@ void gdn_attention_spec_decode(
     SPEC_LAUNCHER(scalar_t);
   }
 #undef SPEC_LAUNCHER
+
+  if (native_spec_recurrent_serial_exact &&
+      native_spec_completion_barrier) {
+    // The exact verifier submits its recurrent/state transaction as a chain
+    // of raw SYCL kernels. Publish one device-side tail marker before the
+    // custom op returns so a following command-graph replay cannot begin from
+    // partially updated GDN state. This is asynchronous: it does not wait on
+    // the host and the in-order queue preserves the full preceding chain.
+    queue.ext_oneapi_submit_barrier();
+    static std::once_flag completion_barrier_marker_once;
+    std::call_once(completion_barrier_marker_once, [] {
+      TORCH_WARN(
+          "VLLM_XPU_GDN_NATIVE_SPEC_COMPLETION_BARRIER reached");
+    });
+  }
 }
 
 void gdn_replayssm_stage_conv(

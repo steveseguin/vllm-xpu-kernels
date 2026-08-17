@@ -2,6 +2,12 @@
 
 #include <torch/all.h>
 
+torch::Tensor qwen_gemma_rms_norm_f32_weight_out(
+    const torch::Tensor& input,
+    const torch::Tensor& weight,
+    torch::Tensor& output,
+    double epsilon);
+
 /**
  * Make sure the shape of A and B is correctly setting before calling below gemm
  * method implemented with OneDNN.

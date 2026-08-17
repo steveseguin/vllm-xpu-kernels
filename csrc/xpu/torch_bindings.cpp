@@ -12,6 +12,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, xpu_ops) {
   at::Tag stride_tag = at::Tag::needs_fixed_stride_order;
 
   xpu_ops.def(
+      "qwen_gemma_rms_norm_f32_weight_out(Tensor input, Tensor weight, "
+      "Tensor! output, float epsilon) -> Tensor");
+  xpu_ops.impl(
+      "qwen_gemma_rms_norm_f32_weight_out",
+      torch::kXPU,
+      &qwen_gemma_rms_norm_f32_weight_out);
+
+  xpu_ops.def(
       "fp8_gemm(Tensor A, Tensor B, ScalarType? out_dtype, Tensor? A_scale_, "
       "Tensor? B_scale_, Tensor? bias_) -> Tensor");
   xpu_ops.impl("fp8_gemm", torch::kXPU, &fp8_gemm);

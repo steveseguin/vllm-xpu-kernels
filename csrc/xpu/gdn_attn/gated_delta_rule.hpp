@@ -5,8 +5,23 @@
 
 namespace gdn {
 static constexpr int sub_group_size = 32;
-template <typename T, typename StateT, int k_bucket_size>
-struct gated_delta_rule_kernel {
+
+template <bool UseSource>
+struct gated_delta_rule_source_indices {
+  explicit gated_delta_rule_source_indices(const int*) {}
+};
+
+template <>
+struct gated_delta_rule_source_indices<true> {
+  explicit gated_delta_rule_source_indices(const int* source_cache_indices)
+      : source_cache_indices(source_cache_indices) {}
+
+  const int* source_cache_indices;
+};
+
+template <typename T, typename StateT, int k_bucket_size, bool UseSource>
+struct gated_delta_rule_kernel
+    : private gated_delta_rule_source_indices<UseSource> {
  public:
   static constexpr int group_size = 256;
   static constexpr int sg_per_group = group_size / sub_group_size;
@@ -33,8 +48,10 @@ struct gated_delta_rule_kernel {
       const int num_k_heads,
       const int head_k_dim,
       const int num_v_heads,
-      const int head_v_dim)
-      : core_attn_out(core_attn_out),
+      const int head_v_dim,
+      const bool skip_nonpositive_cache_indices)
+      : gated_delta_rule_source_indices<UseSource>(nullptr),
+        core_attn_out(core_attn_out),
         q(q),
         k(k),
         v(v),
@@ -52,7 +69,52 @@ struct gated_delta_rule_kernel {
         num_k_heads(num_k_heads),
         head_k_dim(head_k_dim),
         num_v_heads(num_v_heads),
-        head_v_dim(head_v_dim) {}
+        head_v_dim(head_v_dim),
+        skip_nonpositive_cache_indices(skip_nonpositive_cache_indices) {}
+
+  gated_delta_rule_kernel(
+      T* core_attn_out,
+      const T* q,
+      const T* k,
+      const T* v,
+      const T* b,
+      const T* a,
+      const float* A_log,
+      const T* dt_bias,
+      StateT* ssm_state,
+      const int ssm_state_stride_0,
+      const int* query_start_loc,
+      const int* cache_indices,
+      const int* source_cache_indices,
+      const bool* has_initial_state,
+      const int batch_size,
+      const int total_seqlen,
+      const int num_k_heads,
+      const int head_k_dim,
+      const int num_v_heads,
+      const int head_v_dim,
+      const bool skip_nonpositive_cache_indices)
+      : gated_delta_rule_source_indices<UseSource>(source_cache_indices),
+        core_attn_out(core_attn_out),
+        q(q),
+        k(k),
+        v(v),
+        b(b),
+        a(a),
+        A_log(A_log),
+        dt_bias(dt_bias),
+        ssm_state(ssm_state),
+        ssm_state_stride_0(ssm_state_stride_0),
+        query_start_loc(query_start_loc),
+        cache_indices(cache_indices),
+        has_initial_state(has_initial_state),
+        batch_size(batch_size),
+        total_seqlen(total_seqlen),
+        num_k_heads(num_k_heads),
+        head_k_dim(head_k_dim),
+        num_v_heads(num_v_heads),
+        head_v_dim(head_v_dim),
+        skip_nonpositive_cache_indices(skip_nonpositive_cache_indices) {}
 
   static inline sycl::nd_range<3> get_nd_range(
       const int batch_size, const int num_v_heads, const int head_v_dim) {
@@ -92,6 +154,10 @@ struct gated_delta_rule_kernel {
       return;
     }
 
+    const int cache_index = cache_indices[batch_id];
+    if (skip_nonpositive_cache_indices && cache_index <= 0) {
+      return;
+    }
     const float scale = 1.0f / sycl::sqrt(float(head_k_dim));
     float A_log_local = A_log[num_v_heads_id];
     float dt_bias_local = dt_bias[num_v_heads_id];
@@ -104,27 +170,68 @@ struct gated_delta_rule_kernel {
 
     StateT* ssm_state_ptr =
         ssm_state +
-        static_cast<int64_t>(cache_indices[batch_id]) * ssm_state_stride_0;
+        static_cast<int64_t>(cache_index) * ssm_state_stride_0;
+    if constexpr (UseSource) {
+      int source_cache_index = cache_index;
+      const int candidate_source_index =
+          this->source_cache_indices[batch_id];
+      // Match the former copy-then-recur contract.  An invalid source made
+      // copy_ssm_rows a no-op, after which recurrence loaded the existing
+      // destination row.  Only a distinct positive source replaces it.
+      if (cache_index > 0 && candidate_source_index > 0 &&
+          candidate_source_index != cache_index) {
+        source_cache_index = candidate_source_index;
+      }
+      const StateT* source_ssm_state_ptr =
+          ssm_state +
+          static_cast<int64_t>(source_cache_index) * ssm_state_stride_0;
 
-    // load state
-    if (has_initial_state == nullptr || has_initial_state[batch_id]) {
+      // load state
+      if (has_initial_state == nullptr || has_initial_state[batch_id]) {
 #pragma unroll
-      for (int j = 0; j < v_dim_per_sg; ++j) {
+        for (int j = 0; j < v_dim_per_sg; ++j) {
+#pragma unroll
+          for (int i = 0; i < k_bucket_size; ++i) {
+            state_local[j * k_bucket_size + i] =
+                static_cast<float>(
+                    source_ssm_state_ptr
+                        [num_v_heads_id * head_k_dim * head_v_dim +
+                         (k_bucket_size * sg_local_id + i) +
+                         (head_v_dim_id + j) * head_k_dim]);
+          }
+        }
+      } else {
 #pragma unroll
         for (int i = 0; i < k_bucket_size; ++i) {
-          state_local[j * k_bucket_size + i] =
-              static_cast<float>(ssm_state_ptr
-                                     [num_v_heads_id * head_k_dim * head_v_dim +
-                                      (k_bucket_size * sg_local_id + i) +
-                                      (head_v_dim_id + j) * head_k_dim]);
+#pragma unroll
+          for (int j = 0; j < v_dim_per_sg; ++j) {
+            state_local[i * v_dim_per_sg + j] = 0.0f;
+          }
         }
       }
     } else {
-#pragma unroll
-      for (int i = 0; i < k_bucket_size; ++i) {
+      // Keep the ordinary decode load textually identical to the pre-source
+      // kernel.  This specialization has no source pointer in its functor.
+      if (has_initial_state == nullptr || has_initial_state[batch_id]) {
 #pragma unroll
         for (int j = 0; j < v_dim_per_sg; ++j) {
-          state_local[i * v_dim_per_sg + j] = 0.0f;
+#pragma unroll
+          for (int i = 0; i < k_bucket_size; ++i) {
+            state_local[j * k_bucket_size + i] =
+                static_cast<float>(
+                    ssm_state_ptr
+                        [num_v_heads_id * head_k_dim * head_v_dim +
+                         (k_bucket_size * sg_local_id + i) +
+                         (head_v_dim_id + j) * head_k_dim]);
+          }
+        }
+      } else {
+#pragma unroll
+        for (int i = 0; i < k_bucket_size; ++i) {
+#pragma unroll
+          for (int j = 0; j < v_dim_per_sg; ++j) {
+            state_local[i * v_dim_per_sg + j] = 0.0f;
+          }
         }
       }
     }
@@ -263,6 +370,7 @@ struct gated_delta_rule_kernel {
   const int head_k_dim;
   const int num_v_heads;
   const int head_v_dim;
+  const bool skip_nonpositive_cache_indices;
 };
 
 template <typename T, typename StateT, int k_bucket_size>
@@ -286,8 +394,9 @@ void kernel_launcher(
     const int num_k_heads,
     const int head_k_dim,
     const int num_v_heads,
-    const int head_v_dim) {
-  using KERNEL = gated_delta_rule_kernel<T, StateT, k_bucket_size>;
+    const int head_v_dim,
+    const bool skip_nonpositive_cache_indices) {
+  using KERNEL = gated_delta_rule_kernel<T, StateT, k_bucket_size, false>;
   auto range = KERNEL::get_nd_range(batch_size, num_v_heads, head_v_dim);
   assert(head_v_dim % KERNEL::v_dim_per_group == 0);
   queue.submit([&](sycl::handler& cgh) {
@@ -310,7 +419,62 @@ void kernel_launcher(
         num_k_heads,
         head_k_dim,
         num_v_heads,
-        head_v_dim);
+        head_v_dim,
+        skip_nonpositive_cache_indices);
+    cgh.parallel_for(range, task);
+  });
+}
+
+template <typename T, typename StateT, int k_bucket_size>
+void source_kernel_launcher(
+    sycl::queue& queue,
+    T* core_attn_out,
+    const T* q,
+    const T* k,
+    const T* v,
+    const T* b,
+    const T* a,
+    const float* A_log,
+    const T* dt_bias,
+    StateT* ssm_state,
+    const int ssm_state_stride_0,
+    const int* query_start_loc,
+    const int* cache_indices,
+    const int* source_cache_indices,
+    const bool* has_initial_state,
+    const int batch_size,
+    const int total_seqlen,
+    const int num_k_heads,
+    const int head_k_dim,
+    const int num_v_heads,
+    const int head_v_dim,
+    const bool skip_nonpositive_cache_indices) {
+  using KERNEL = gated_delta_rule_kernel<T, StateT, k_bucket_size, true>;
+  auto range = KERNEL::get_nd_range(batch_size, num_v_heads, head_v_dim);
+  assert(head_v_dim % KERNEL::v_dim_per_group == 0);
+  queue.submit([&](sycl::handler& cgh) {
+    KERNEL task(
+        core_attn_out,
+        q,
+        k,
+        v,
+        b,
+        a,
+        A_log,
+        dt_bias,
+        ssm_state,
+        ssm_state_stride_0,
+        query_start_loc,
+        cache_indices,
+        source_cache_indices,
+        has_initial_state,
+        batch_size,
+        total_seqlen,
+        num_k_heads,
+        head_k_dim,
+        num_v_heads,
+        head_v_dim,
+        skip_nonpositive_cache_indices);
     cgh.parallel_for(range, task);
   });
 }
@@ -332,7 +496,9 @@ void gated_delta_rule(
     const std::optional<torch::Tensor>&
         has_initial_state,  // [batch_size] or None
     const int num_prefills,
-    const int num_decodes) {
+    const int num_decodes,
+    const bool skip_nonpositive_cache_indices = false,
+    const std::optional<torch::Tensor>& source_cache_indices = std::nullopt) {
   if (num_prefills == 0 && num_decodes == 0) {
     return;
   }
@@ -348,6 +514,14 @@ void gated_delta_rule(
   const int head_v_dim = v.size(2);
   const int ssm_state_stride_0 = ssm_state.stride(0);
 
+  TORCH_CHECK(cache_indices.scalar_type() == at::kInt);
+  TORCH_CHECK(cache_indices.is_contiguous());
+  TORCH_CHECK(cache_indices.numel() >= batch_size);
+  if (source_cache_indices.has_value()) {
+    TORCH_CHECK(source_cache_indices->scalar_type() == at::kInt);
+    TORCH_CHECK(source_cache_indices->is_contiguous());
+    TORCH_CHECK(source_cache_indices->numel() >= batch_size);
+  }
   TORCH_CHECK(num_v_heads % num_k_heads == 0);
   TORCH_CHECK(
       A_log.scalar_type() == at::kFloat,
@@ -364,30 +538,61 @@ void gated_delta_rule(
   TORCH_CHECK(head_k_dim % sub_group_size == 0);
   const int k_bucket_size = head_k_dim / sub_group_size;
 
-#define KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)   \
-  kernel_launcher<scalar_t, state_scalar_t, k_bucket_size>(        \
-      queue,                                                       \
-      reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),       \
-      reinterpret_cast<scalar_t*>(q.data_ptr()),                   \
-      reinterpret_cast<scalar_t*>(k.data_ptr()),                   \
-      reinterpret_cast<scalar_t*>(v.data_ptr()),                   \
-      reinterpret_cast<scalar_t*>(b.data_ptr()),                   \
-      reinterpret_cast<scalar_t*>(a.data_ptr()),                   \
-      reinterpret_cast<float*>(A_log.data_ptr()),                  \
-      reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),             \
-      reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),     \
-      ssm_state_stride_0,                                          \
-      reinterpret_cast<int*>(query_start_loc.data_ptr()),          \
-      reinterpret_cast<int*>(cache_indices.data_ptr()),            \
-      has_initial_state.has_value()                                \
-          ? reinterpret_cast<bool*>(has_initial_state->data_ptr()) \
-          : nullptr,                                               \
-      batch_size,                                                  \
-      total_seqlen,                                                \
-      num_k_heads,                                                 \
-      head_k_dim,                                                  \
-      num_v_heads,                                                 \
-      head_v_dim);
+#define KERNEL_LAUNCHER(scalar_t, state_scalar_t, k_bucket_size)       \
+  do {                                                                \
+    if (source_cache_indices.has_value()) {                            \
+      source_kernel_launcher<scalar_t, state_scalar_t, k_bucket_size>( \
+          queue,                                                       \
+          reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),       \
+          reinterpret_cast<scalar_t*>(q.data_ptr()),                   \
+          reinterpret_cast<scalar_t*>(k.data_ptr()),                   \
+          reinterpret_cast<scalar_t*>(v.data_ptr()),                   \
+          reinterpret_cast<scalar_t*>(b.data_ptr()),                   \
+          reinterpret_cast<scalar_t*>(a.data_ptr()),                   \
+          reinterpret_cast<float*>(A_log.data_ptr()),                  \
+          reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),             \
+          reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),     \
+          ssm_state_stride_0,                                          \
+          reinterpret_cast<int*>(query_start_loc.data_ptr()),          \
+          reinterpret_cast<int*>(cache_indices.data_ptr()),            \
+          reinterpret_cast<int*>(source_cache_indices->data_ptr()),    \
+          has_initial_state.has_value()                                \
+              ? reinterpret_cast<bool*>(has_initial_state->data_ptr()) \
+              : nullptr,                                               \
+          batch_size,                                                  \
+          total_seqlen,                                                \
+          num_k_heads,                                                 \
+          head_k_dim,                                                  \
+          num_v_heads,                                                 \
+          head_v_dim,                                                  \
+          skip_nonpositive_cache_indices);                             \
+    } else {                                                           \
+      kernel_launcher<scalar_t, state_scalar_t, k_bucket_size>(        \
+          queue,                                                       \
+          reinterpret_cast<scalar_t*>(core_attn_out.data_ptr()),       \
+          reinterpret_cast<scalar_t*>(q.data_ptr()),                   \
+          reinterpret_cast<scalar_t*>(k.data_ptr()),                   \
+          reinterpret_cast<scalar_t*>(v.data_ptr()),                   \
+          reinterpret_cast<scalar_t*>(b.data_ptr()),                   \
+          reinterpret_cast<scalar_t*>(a.data_ptr()),                   \
+          reinterpret_cast<float*>(A_log.data_ptr()),                  \
+          reinterpret_cast<scalar_t*>(dt_bias.data_ptr()),             \
+          reinterpret_cast<state_scalar_t*>(ssm_state.data_ptr()),     \
+          ssm_state_stride_0,                                          \
+          reinterpret_cast<int*>(query_start_loc.data_ptr()),          \
+          reinterpret_cast<int*>(cache_indices.data_ptr()),            \
+          has_initial_state.has_value()                                \
+              ? reinterpret_cast<bool*>(has_initial_state->data_ptr()) \
+              : nullptr,                                               \
+          batch_size,                                                  \
+          total_seqlen,                                                \
+          num_k_heads,                                                 \
+          head_k_dim,                                                  \
+          num_v_heads,                                                 \
+          head_v_dim,                                                  \
+          skip_nonpositive_cache_indices);                             \
+    }                                                                  \
+  } while (0);
 
 #define BUCKET_DISPATCH(scalar_t, state_scalar_t, k_bucket_size) \
   switch (k_bucket_size) {                                       \

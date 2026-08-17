@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <limits>
 
 #include <sycl/sycl.hpp>
 #include <torch/all.h>
@@ -584,7 +585,6 @@ struct store_conv_states_kernel {
       const int total_spec_tokens,
       const int num_actual_tokens,
       const int state_cols,
-      const int state_len,
       const int num_k_heads,
       const int head_k_dim,
       const int num_v_heads,
@@ -3816,8 +3816,45 @@ void copy_ssm_rows(
     const torch::Tensor& dest_indices,
     const torch::Tensor& src_indices) {
   using KERNEL = copy_ssm_rows_kernel<StateT>;
-  const int rows = dest_indices.size(0);
-  const int state_elems = ssm_state.stride(0);
+  TORCH_CHECK(
+      ssm_state.dim() == 4 && ssm_state.size(0) > 0,
+      "ssm_state must be a non-empty rank-4 tensor");
+  TORCH_CHECK(
+      ssm_state.stride(3) == 1 &&
+          ssm_state.stride(2) == ssm_state.size(3) &&
+          ssm_state.stride(1) == ssm_state.size(2) * ssm_state.size(3),
+      "ssm_state must have a dense logical payload within each row");
+  TORCH_CHECK(
+      dest_indices.dim() == 1 && src_indices.dim() == 1 &&
+          dest_indices.scalar_type() == at::kInt &&
+          src_indices.scalar_type() == at::kInt &&
+          dest_indices.is_contiguous() && src_indices.is_contiguous() &&
+          dest_indices.numel() == src_indices.numel() &&
+          dest_indices.numel() > 0,
+      "SSM row indices must be equal-length non-empty contiguous int32 vectors");
+  TORCH_CHECK(
+      dest_indices.numel() <= std::numeric_limits<int>::max(),
+      "SSM row count exceeds int indexing range");
+  const int rows = static_cast<int>(dest_indices.numel());
+  // The production hybrid-cache allocation can give each logical SSM row a
+  // stride that also spans convolution-state/padding bytes in the unified
+  // page.  Copying stride(0) therefore overwrites the destination slot's
+  // convolution history.  Copy only the logical SSM payload while retaining
+  // stride(0) solely as the per-slot address increment.
+  const int64_t logical_state_elems =
+      ssm_state.size(1) * ssm_state.size(2) * ssm_state.size(3);
+  TORCH_CHECK(
+      logical_state_elems > 0 &&
+          logical_state_elems <= std::numeric_limits<int>::max(),
+      "logical SSM row exceeds int indexing range");
+  const int state_elems = static_cast<int>(logical_state_elems);
+  TORCH_CHECK(
+      rows <= std::numeric_limits<int>::max() / state_elems,
+      "SSM row copy launch exceeds int indexing range");
+  TORCH_CHECK(
+      ssm_state.stride(0) >= logical_state_elems &&
+          ssm_state.stride(0) <= std::numeric_limits<int>::max(),
+      "SSM physical row stride is invalid or exceeds int indexing range");
   auto range = KERNEL::get_nd_range(rows, state_elems);
   queue.submit([&](sycl::handler& cgh) {
     KERNEL task(
