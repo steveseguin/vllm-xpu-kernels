@@ -947,14 +947,11 @@ void gdn_attention_spec_decode(
         "VLLM_XPU_GDN_NATIVE_SPEC_RECURRENT_SERIAL_EXACT requires "
         "VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH=1");
     TORCH_CHECK(
-        !native_spec_prefix_base_state,
-        "exact recurrent proof currently requires "
-        "VLLM_XPU_GDN_NATIVE_SPEC_PREFIX_BASE_STATE=0");
-    TORCH_CHECK(
         num_spec_decodes == 1 && total_spec_tokens == 4 &&
-            spec_state_indices_tensor.size(1) == 4,
+            spec_state_indices_tensor.size(1) ==
+                (native_spec_prefix_base_state ? 5 : 4),
         "exact recurrent proof requires one request with four verifier rows "
-        "and four state columns");
+        "and one state column per row, plus the optional prefix-base column");
     TORCH_CHECK(
         queue.has_property<sycl::property::queue::in_order>(),
         "exact recurrent proof requires an in-order XPU queue");
@@ -1095,7 +1092,7 @@ void gdn_attention_spec_decode(
         conv_bias,                                                        \
         conv_state,                                                       \
         spec_query_start_loc,                                             \
-        spec_token_indices,                                               \
+        std::nullopt,                                                     \
         running_state_indices,                                            \
         has_initial_state,                                                \
         std::nullopt,                                                     \
@@ -1108,25 +1105,43 @@ void gdn_attention_spec_decode(
     gdn::spec_decode::scatter_z<scalar_t>(                                \
         queue, z, compact_z, spec_token_indices, num_actual_tokens);       \
     if (native_spec_recurrent_serial_exact) {                             \
-      /* The exact proof mode is deliberately non-prefix-base.  Use the    \
-       * established token-indexed publisher here: unlike the newer 3-D   \
-       * prefix-capable publisher, it covers all four verifier rows when  \
-       * the physical convolution cache includes speculative padding. */  \
-      gdn::spec_decode::store_conv_states<scalar_t>(                      \
-          queue,                                                          \
-          conv_state,                                                     \
-          base_conv_state,                                                \
-          projected_states_qkvz,                                          \
-          spec_token_indices,                                             \
-          spec_query_start_loc,                                           \
-          spec_state_indices_tensor,                                      \
-          num_spec_decodes,                                               \
-          num_actual_tokens,                                              \
-          local_num_k_heads,                                              \
-          head_k_dim,                                                     \
-          local_num_v_heads,                                              \
-          head_v_dim,                                                     \
-          reorder_input);                                                 \
+      if (native_spec_prefix_base_state) {                                \
+        gdn::spec_decode::store_conv_states_exact<scalar_t>(              \
+            queue,                                                        \
+            conv_state,                                                   \
+            base_conv_state,                                              \
+            projected_states_qkvz,                                        \
+            spec_token_indices,                                           \
+            spec_query_start_loc,                                         \
+            spec_state_indices_tensor,                                    \
+            num_spec_decodes,                                             \
+            spec_state_indices_tensor.size(1),                            \
+            num_actual_tokens,                                            \
+            local_num_k_heads,                                            \
+            head_k_dim,                                                   \
+            local_num_v_heads,                                            \
+            head_v_dim,                                                   \
+            reorder_input,                                                \
+            true);                                                        \
+      } else {                                                            \
+        /* The token-indexed publisher is the proven non-prefix path when  \
+         * the physical convolution cache includes speculative padding. */ \
+        gdn::spec_decode::store_conv_states<scalar_t>(                    \
+            queue,                                                        \
+            conv_state,                                                   \
+            base_conv_state,                                              \
+            projected_states_qkvz,                                        \
+            spec_token_indices,                                           \
+            spec_query_start_loc,                                         \
+            spec_state_indices_tensor,                                    \
+            num_spec_decodes,                                             \
+            num_actual_tokens,                                            \
+            local_num_k_heads,                                            \
+            head_k_dim,                                                   \
+            local_num_v_heads,                                            \
+            head_v_dim,                                                   \
+            reorder_input);                                               \
+      }                                                                   \
       trace_conv_publish_once<scalar_t>(                                  \
           queue, conv_state, spec_state_indices_tensor);                  \
     } else {                                                              \
@@ -1156,17 +1171,19 @@ void gdn_attention_spec_decode(
           running_state_indices);                                         \
     }                                                                     \
     if (native_spec_recurrent_serial_exact) {                             \
+      const int64_t exact_state_offset =                                  \
+          native_spec_prefix_base_state ? 1 : 0;                          \
       for (int64_t spec_pos = 0; spec_pos < 4; ++spec_pos) {             \
         auto current_state_indices =                                     \
             spec_state_indices_tensor                                    \
                 .narrow(0, 0, num_spec_decodes)                          \
-                .select(1, spec_pos);                                     \
+                .select(1, spec_pos + exact_state_offset);                \
         auto source_state_indices = current_state_indices;               \
-        if (spec_pos > 0) {                                               \
+        if (native_spec_prefix_base_state || spec_pos > 0) {              \
           source_state_indices =                                         \
               spec_state_indices_tensor                                  \
                   .narrow(0, 0, num_spec_decodes)                        \
-                  .select(1, spec_pos - 1);                               \
+                  .select(1, spec_pos + exact_state_offset - 1);          \
         }                                                                 \
         auto core_step = exact_core.narrow(0, spec_pos, 1);              \
         auto q_step = q.narrow(0, spec_pos, 1);                          \
