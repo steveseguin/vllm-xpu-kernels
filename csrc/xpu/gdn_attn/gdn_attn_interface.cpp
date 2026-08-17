@@ -399,12 +399,15 @@ void gdn_attention(
         conv_bias,                                                \
         conv_state,                                               \
         non_spec_query_start_loc,                                 \
+        std::nullopt,                                             \
         non_spec_state_indices_tensor,                            \
         has_initial_state,                                        \
+        std::nullopt,                                             \
         act_mode,                                                 \
         pad_slot_id,                                              \
         num_prefills,                                             \
         num_decodes,                                              \
+        0,                                                        \
         reorder_input);                                           \
     gdn::gated_delta_rule(                                        \
         queue,                                                    \
@@ -1092,11 +1095,14 @@ void gdn_attention_spec_decode(
         conv_bias,                                                        \
         conv_state,                                                       \
         spec_query_start_loc,                                             \
+        spec_token_indices,                                               \
         running_state_indices,                                            \
         has_initial_state,                                                \
+        std::nullopt,                                                     \
         act_mode,                                                         \
         -1,                                                               \
         num_spec_decodes,                                                 \
+        0,                                                                \
         0,                                                                \
         reorder_input);                                                   \
     gdn::spec_decode::scatter_z<scalar_t>(                                \
