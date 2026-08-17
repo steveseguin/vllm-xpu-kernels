@@ -24,14 +24,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
   // FIXME: torch op check consider input & weight is mutable in some ut
   // cases. so we make it mutable here.
   ops.def(
-      "rms_norm(Tensor! result, Tensor input, Tensor weight, float epsilon) "
+      "rms_norm(Tensor! result, Tensor input, Tensor? weight, float epsilon) "
       "-> "
       "()");
   ops.impl("rms_norm", torch::kXPU, &rms_norm);
 
   // In-place fused Add and RMS Normalization.
   ops.def(
-      "fused_add_rms_norm(Tensor! input, Tensor! residual, Tensor weight, "
+      "fused_add_rms_norm(Tensor! input, Tensor! residual, Tensor? weight, "
       "float epsilon) -> ()");
   ops.impl("fused_add_rms_norm", torch::kXPU, &fused_add_rms_norm);
 
@@ -50,8 +50,14 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "rms_norm_per_block_quant(Tensor! result, Tensor input, "
       "Tensor weight, Tensor! scale, float epsilon, "
       "Tensor? scale_ub, Tensor!? residual, int group_size, "
-      "bool is_scale_transposed) -> ()");
+      "bool is_scale_transposed, bool scale_ue8m0=False) -> ()");
   ops.impl("rms_norm_per_block_quant", torch::kXPU, &rms_norm_per_block_quant);
+
+  ops.def(
+      "rms_norm_mxfp4_quant(Tensor! result, Tensor input, Tensor weight, "
+      "Tensor! scale, float epsilon, Tensor!? residual, int group_size) "
+      "-> ()");
+  ops.impl("rms_norm_mxfp4_quant", torch::kXPU, &rms_norm_mxfp4_quant);
 
   // Fused RMSNorm + static FP8 quantization.
   ops.def(
@@ -79,6 +85,27 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "silu_and_mul_quant(Tensor! result, Tensor input, Tensor scale) -> ()");
   ops.impl("silu_and_mul_quant", torch::kXPU, &silu_and_mul_quant);
 
+  // Fused SiLU + Mul + per-block dynamic quantization (FP8 or INT8).
+  ops.def(
+      "silu_and_mul_per_block_quant("
+      "Tensor! out, "
+      "Tensor input, "
+      "Tensor! scales, "
+      "int group_size, "
+      "Tensor? scale_ub=None, "
+      "bool is_scale_transposed=False, "
+      "bool scale_ue8m0=False) -> ()");
+  ops.impl(
+      "silu_and_mul_per_block_quant",
+      torch::kXPU,
+      &silu_and_mul_per_block_quant);
+
+  ops.def(
+      "silu_and_mul_mxfp4_quant("
+      "Tensor! out, Tensor input, Tensor! scales, "
+      "int group_size, float eps=1e-10) -> ()");
+  ops.impl("silu_and_mul_mxfp4_quant", torch::kXPU, &silu_and_mul_mxfp4_quant);
+
   ops.def("mul_and_silu(Tensor! out, Tensor input) -> ()");
   ops.impl("mul_and_silu", torch::kXPU, &mul_and_silu);
 
@@ -87,6 +114,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   ops.def("gelu_tanh_and_mul(Tensor! out, Tensor input) -> ()");
   ops.impl("gelu_tanh_and_mul", torch::kXPU, &gelu_tanh_and_mul);
+
+  ops.def(
+      "situ_and_mul(Tensor! out, Tensor input, float beta=1.0, float "
+      "linear_beta=-1.0) -> ()");
+  ops.impl("situ_and_mul", torch::kXPU, &situ_and_mul);
 
   ops.def("fatrelu_and_mul(Tensor! out, Tensor! input, float threshold) -> ()");
   ops.impl("fatrelu_and_mul", torch::kXPU, &fatrelu_and_mul);
@@ -144,7 +176,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "per_token_group_fp8_quant(Tensor input, Tensor! output_q, Tensor! "
       "output_s, "
       "int group_size, float eps, float fp8_min, float fp8_max, bool "
-      "scale_ue8m0) -> ()");
+      "scale_ue8m0, bool dummy_is_scale_transposed, bool dummy_is_tma_aligned "
+      ") -> ()");
   ops.impl(
       "per_token_group_fp8_quant", torch::kXPU, &per_token_group_quant_fp8);
 
@@ -199,6 +232,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "int device=-1) -> ()");
   ops.impl("xpu_memcpy_sync", &xpu_memcpy_sync);
 
+  // Page-lock an existing host range and import it into the device context so
+  // transfers can use direct DMA instead of staged/synchronous copies. Host
+  // memory outside the caching host allocator (e.g. a shared mmap region) has
+  // no other way to become pinned. Returns false if registration is
+  // unsupported, in which case transfers remain correct but slower.
+  ops.def("xpu_host_register(Tensor ptr, int n_bytes) -> bool");
+  ops.impl("xpu_host_register", &xpu_host_register);
+  ops.def("xpu_host_unregister(Tensor ptr) -> bool");
+  ops.impl("xpu_host_unregister", &xpu_host_unregister);
+
   // Merge attn states
   // Implements section 2.2 of https://www.arxiv.org/pdf/2501.01005
   // can be used to combine partial attention results (in the split-KV case)
@@ -209,7 +252,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "    Tensor prefix_output,"
       "    Tensor prefix_lse,"
       "    Tensor suffix_output,"
-      "    Tensor suffix_lse) -> ()");
+      "    Tensor suffix_lse,"
+      "    int? prefill_tokens_with_context=None,"
+      "    Tensor? output_scale=None) -> ()");
   ops.impl("merge_attn_states", torch::kXPU, &merge_attn_states);
 }
 
@@ -290,6 +335,9 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _cache_ops), cache_ops) {
       "gather_and_maybe_dequant_cache",
       torch::kXPU,
       &gather_and_maybe_dequant_cache);
+
+  cache_ops.def("getMemoryInfo(int device_index) -> (int, int)");
+  cache_ops.impl("getMemoryInfo", &getMemoryInfo);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

@@ -126,6 +126,8 @@ class XeFMHAFwdSplitKVKernel {
   static constexpr bool Sink = CollectiveEpilogue::Sink;
   using ElementSink = typename CollectiveEpilogue::ElementSink;
 
+  static constexpr int kXeMaxSurfaceRows = 1 << 24;
+
   // Device side arguments
   struct KernelArguments {
     ProblemShape shape;
@@ -272,7 +274,10 @@ class XeFMHAFwdSplitKVKernel {
 
       auto sequence_length_shape = get_sequence_length_shape(s, idx_b);
       auto [seq_len_qo, seq_len_kv] = sequence_length_shape;
-      if (blk_q * get<0>(TileShapeQK{}) >= seq_len_qo) continue;
+      // Decode packs the GQA head-group into the Q/row dimension (seq_len_qo
+      // is always 1). blk_q tiles head_group_q in steps of the packed-Q tile
+      // size, so skip work-groups whose first head-group row is out of range.
+      if (blk_q * get<0>(TileShapeQK{}) >= head_group_q) continue;
 
       auto offset = cute::min(seq_len_qo, seq_len_kv);
       auto discard_seq_coord = seq_len_qo - offset;
@@ -442,23 +447,42 @@ class XeFMHAFwdSplitKVKernel {
       int end_blk = kv_split_offset + num_effective_kv_blocks;
 
       CollectiveMainloop mainloop(params.mainloop, shared_storage.mainloop);
-
-      mainloop(
-          Q(_, _, head, l_coord),
-          K(_, _, head, l_coord),
-          V(_, _, head, l_coord),
-          tArA,
-          tA_max,
-          tA_sum,
-          blk_qv,
-          idx_b,
-          start_blk,
-          end_blk,
-          k_blocks,
-          thr_id,
-          seq_len,
-          full_tile_offset,
-          discard_seq_coord);
+      bool has_large_surface = kXeMaxSurfaceRows < total_seqlen_kv;
+      if (has_large_surface) {
+        mainloop.template operator()<true>(
+            Q(_, _, head, l_coord),
+            K(_, _, head, l_coord),
+            V(_, _, head, l_coord),
+            tArA,
+            tA_max,
+            tA_sum,
+            blk_qv,
+            idx_b,
+            start_blk,
+            end_blk,
+            k_blocks,
+            thr_id,
+            seq_len,
+            full_tile_offset,
+            discard_seq_coord);
+      } else {
+        mainloop.template operator()<false>(
+            Q(_, _, head, l_coord),
+            K(_, _, head, l_coord),
+            V(_, _, head, l_coord),
+            tArA,
+            tA_max,
+            tA_sum,
+            blk_qv,
+            idx_b,
+            start_blk,
+            end_blk,
+            k_blocks,
+            thr_id,
+            seq_len,
+            full_tile_offset,
+            discard_seq_coord);
+      }
 
       if constexpr (
           !is_empty_v<MainloopSharedStorage> &&

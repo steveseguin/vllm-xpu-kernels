@@ -11,16 +11,15 @@
 
 torch::Tensor cutlass_grouped_gemm_interface(
     torch::Tensor ptr_A,
+    const c10::optional<at::Tensor>& ptr_A_scale,
     torch::Tensor ptr_B,
-    const c10::optional<at::Tensor>& ptr_scales,
+    const c10::optional<at::Tensor>& ptr_B_scale,
     const c10::optional<at::Tensor>& ptr_bias,
     torch::Tensor ptr_D,
     torch::Tensor rows_per_expert,
     int64_t N,
     int64_t K,
-    int64_t num_experts,
-    bool is_B_int4,
-    bool is_B_mxfp4) {
+    int64_t num_experts) {
   if (vllm::xpu::force_xe_default_kernel()) {
 #ifdef VLLM_XPU_ENABLE_XE_DEFAULT
     int64_t groups = num_experts;
@@ -32,21 +31,23 @@ torch::Tensor cutlass_grouped_gemm_interface(
         "XE default cutlass kernel is not enabled in this build, force use XE "
         "default kernel failed.");
 #endif
-  } else if (vllm::xpu::is_xe2_arch()) {
+  } else if (vllm::xpu::is_xe2_arch() || vllm::xpu::is_xe3_arch()) {
 #ifdef VLLM_XPU_ENABLE_XE2
-    // Use XE2 cutlass kernel
+    // Xe2 grouped GEMM currently consumes high-precision A (W16A16 / W8A16).
+    // When callers pass FP8 activations + ptr_A_scale, Python
+    // (fused_moe_interface._apply_kernel) dequants A before this entry.
+    // Device W8A8 with ptr_A_scale is not yet implemented here.
+    (void)ptr_A_scale;
     return cutlass_grouped_gemm_xe2(
         ptr_A,
         ptr_B,
-        ptr_scales,
+        ptr_B_scale,
         ptr_bias,
         ptr_D,
         rows_per_expert,
         N,
         K,
-        num_experts,
-        is_B_int4,
-        is_B_mxfp4);
+        num_experts);
 #else
     TORCH_CHECK(false, "XE2 cutlass kernel is not enabled in this build.");
 #endif

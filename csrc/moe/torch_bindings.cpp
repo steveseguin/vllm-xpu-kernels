@@ -4,7 +4,9 @@
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
   // Calculate the result of moe by summing up the partial results
   // from all selected experts.
-  m.def("moe_sum(Tensor input, Tensor! output) -> ()");
+  m.def(
+      "moe_sum(Tensor input, Tensor! output, Tensor? topk_ids, "
+      "Tensor? expert_map) -> ()");
   m.impl("moe_sum", torch::kXPU, &moe_sum);
 
   // Aligning the number of tokens to be processed by each expert such
@@ -47,49 +49,40 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "                     Tensor? maybe_expert_map) -> () ");
   m.impl("moe_lora_align_block_size", torch::kXPU, &moe_lora_align_block_size);
 
-  // Apply grouped topk routing to select experts.
+  // Apply fused grouped topk routing to select experts.
+  // bias and scores may have different dtypes.
+  // scoring_func: 0=none (softmax pre-applied), 1=sigmoid.
+  // topk_values is always float32.
   m.def(
-      "grouped_topk(Tensor scores, Tensor scores_with_bias, int n_group, int "
-      "topk_group, int topk, bool renormalize, float "
-      "routed_scaling_factor) -> (Tensor, Tensor)");
+      "grouped_topk(Tensor scores, int n_group, int topk_group, "
+      "int topk, bool renormalize, float routed_scaling_factor, "
+      "Tensor bias, int scoring_func) -> (Tensor, Tensor)");
   m.impl("grouped_topk", torch::kXPU, &grouped_topk);
-
-  // Fused Grouped TopK
-  m.def(
-      "fused_grouped_topk(Tensor hidden_states, Tensor gating_output, int "
-      "n_topk, "
-      "bool renormalize, int n_expert_group, int n_topk_group, str "
-      "scoring_func, float routed_scaling_factor, Tensor? bias=None) -> "
-      "(Tensor, Tensor)");
-  m.impl("fused_grouped_topk", torch::kXPU, &fused_grouped_topk);
   // Apply topk softmax to the gating outputs.
   m.def(
       "topk_softmax(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
       "token_expert_indices, Tensor gating_output, bool renormalize, Tensor? "
-      "bias) -> ()");
+      "bias, Tensor? is_padding) -> ()");
   m.impl("topk_softmax", torch::kXPU, &topk_softmax);
   // Apply topk sigmoid to the gating outputs.
   m.def(
       "topk_sigmoid(Tensor! topk_weights, Tensor! topk_indices, Tensor! "
-      "token_expert_indices, Tensor gating_output, bool renormalize, Tensor? "
-      "bias) -> ()");
+      "token_expert_indices, Tensor gating_output, bool renormalize, "
+      "Tensor? bias, float routed_scaling_factor, Tensor? is_padding) -> ()");
   m.impl("topk_sigmoid", torch::kXPU, &topk_sigmoid);
+  // Apply topk softplus sqrt to the gating outputs.
+  m.def(
+      "topk_softplus_sqrt(Tensor! topk_weights, Tensor! topk_indices, "
+      "Tensor! token_expert_indices, Tensor gating_output, bool renormalize, "
+      "float routed_scaling_factor, Tensor? correction_bias=None, Tensor? "
+      "input_ids=None, Tensor? tid2eid=None, Tensor? is_padding=None) -> ()");
+  m.impl("topk_softplus_sqrt", torch::kXPU, &topk_softplus_sqrt);
   // Apply topk softmax to the gating outputs.
   m.def(
       "moe_gather(Tensor! output, Tensor moe_output, Tensor topk_weights, "
       "Tensor unpermuted_row_to_permuted_row, "
       "int num_experts) -> ()");
   m.impl("moe_gather", torch::kXPU, &moe_gather);
-  m.def(
-      "fused_moe_prologue(Tensor input, Tensor? input_scales, Tensor "
-      "token_selected_experts, "
-      "Tensor "
-      "token_final_scales, Tensor workspace, int hidden_size, int inter_size, "
-      "int block_k, "
-      "int ep_rank, int ep_size,"
-      "int num_experts_on_rank) -> "
-      "()");
-  m.impl("fused_moe_prologue", torch::kXPU, &fused_moe_prologue);
   m.def(
       "init_expert_map(Tensor expert_map,"
       "int num_experts, "
@@ -106,6 +99,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
       "local_experts_num) -> "
       "()");
   m.impl("remap_hidden_states", torch::kXPU, &remap_hidden_states);
+
+  m.def(
+      "reorder_mxfp_scales(Tensor A_scales, Tensor rows_per_expert, "
+      "int total_padded_rows) -> Tensor");
+  m.impl("reorder_mxfp_scales", torch::kXPU, &reorder_mxfp_scales);
 }
 
 REGISTER_EXTENSION(TORCH_EXTENSION_NAME)

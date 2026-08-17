@@ -524,10 +524,14 @@ void remap_hidden_states(
     LAUNCH_REMAP_HIDDEN_STATES(TA, TS, 4);              \
   } else if (TopK == 6) {                               \
     LAUNCH_REMAP_HIDDEN_STATES(TA, TS, 6);              \
+  } else if (TopK == 7) {                               \
+    LAUNCH_REMAP_HIDDEN_STATES(TA, TS, 7);              \
   } else if (TopK == 8) {                               \
     LAUNCH_REMAP_HIDDEN_STATES(TA, TS, 8);              \
   } else if (TopK == 10) {                              \
     LAUNCH_REMAP_HIDDEN_STATES(TA, TS, 10);             \
+  } else if (TopK == 16) {                              \
+    LAUNCH_REMAP_HIDDEN_STATES(TA, TS, 16);             \
   } else {                                              \
     throw std::runtime_error("Unsupported TopK value"); \
   }
@@ -543,7 +547,8 @@ void remap_hidden_states(
     DISPATCH_TOPK_LAUNCH(scalar_t, float, TopK);
   } else if (hidden_states.scalar_type() == torch::kFloat8_e4m3fn) {
     using scalar_t = uint8_t;
-    if (hidden_states_scales->scalar_type() == torch::kFloat32) {
+    if (!hidden_states_scales.has_value() ||
+        hidden_states_scales->scalar_type() == torch::kFloat32) {
       DISPATCH_TOPK_LAUNCH(scalar_t, float, TopK);
     } else if (hidden_states_scales->scalar_type() == torch::kFloat8_e8m0fnu) {
       DISPATCH_TOPK_LAUNCH(scalar_t, uint8_t, TopK);

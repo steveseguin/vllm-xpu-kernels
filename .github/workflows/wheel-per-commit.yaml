@@ -16,13 +16,13 @@ env:
 
 jobs:
   build-wheel-on-pvc:
-    runs-on: self-hosted-pvc
+    runs-on: self-hosted-pvc-cpu
     if: |
       github.event_name == 'workflow_dispatch' || 
       (github.event.workflow_run.conclusion == 'success' && 
       github.event.workflow_run.event == 'push')
     container:                      
-      image: pytorch/manylinux2_28-builder:xpu-v2.11.0-rc6
+      image: intelgpu/manylinux2_28-builder:xpu_2619-26.0
       options: --user root
     steps:
       - name: Checkout
@@ -42,7 +42,7 @@ jobs:
 
       - name: build wheel
         run: |
-          source /opt/intel/oneapi/2025.3/oneapi-vars.sh
+          source /opt/intel/oneapi/2026.0/oneapi-vars.sh
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
           git submodule sync && git submodule update --init --recursive
           pip install -r requirements.txt
@@ -108,7 +108,7 @@ jobs:
           echo "Download: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
 
   clean-repo-pvc:
-    runs-on: self-hosted-pvc
+    runs-on: self-hosted-pvc-cpu
     needs: build-wheel-on-pvc
     steps:
       - name: Clean workspace

@@ -30,7 +30,7 @@ Kernels are written in SYCL/DPC++ and leverage [oneDNN](https://github.com/oneap
 | Category | Operations |
 |---|---|
 | **Normalization** | RMS norm, fused add-RMS norm, layer norm |
-| **Activation** | SiLU-and-mul, mul-and-SiLU, GeLU (fast/new/quick/tanh), SwigluOAI |
+| **Activation** | SiLU-and-mul, mul-and-SiLU, GeLU (fast/new/quick/tanh), SwigluOAI, SituGLU |
 | **Attention** | Flash attention (variable-length), GDN attention, XE2 attention variants |
 | **Positional Encoding** | Rotary embedding (NeoX and GPT-J styles), DeepSeek scaling RoPE |
 | **Mixture of Experts** | TopK scoring (softmax/sigmoid), grouped TopK, fused grouped TopK; MoE align sum, MoE gather, expert remapping |
@@ -42,8 +42,8 @@ Kernels are written in SYCL/DPC++ and leverage [oneDNN](https://github.com/oneap
 ## Requirements
 
 - **Python**: 3.9 – 3.12
-- **PyTorch**: 2.11.0+xpu
-- **oneAPI**: 2025.3 ([Base Toolkit download](https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html))
+- **PyTorch**: 2.13.0+xpu
+- **oneAPI**: 2026.0 ([Base Toolkit download](https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html))
 - **CMake**: ≥ 3.26
 - **Ninja** build system
 
@@ -55,7 +55,7 @@ vLLM calls `import vllm_xpu_kernels._C` at startup, which registers all custom o
 
 ### Installation
 
-**1. Install oneAPI 2025.3**
+**1. Install oneAPI 2026.0**
 
 Download and install the [Intel oneAPI Base Toolkit](https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html), then source the environment:
 
@@ -110,6 +110,16 @@ python -m build --wheel --no-isolation
 ### Using with vLLM
 
 After [vLLM RFC#33214](https://github.com/vllm-project/vllm/issues/33214) was completed, vLLM-XPU migrated to a `vllm-xpu-kernels`-based implementation. Installing the latest vLLM for XPU will pull in `vllm-xpu-kernels` automatically as a wheel dependency — no manual integration is required.
+
+### Kernel Configuration
+
+By default, vLLM-XPU compiles kernels for common models (Llama, Qwen, DeepSeek). For customization:
+
+```bash
+VLLM_CHUNK_PREFILL_CONFIG=chunk_prefill_full.conf VLLM_PAGED_DECODE_CONFIG=paged_decode_full.conf pip install .
+```
+
+See [KERNEL_CONFIGURATION.md](KERNEL_CONFIGURATION.md) for detailed guidance on kernel configuration, presets, and troubleshooting missing kernels.
 
 ## Testing
 

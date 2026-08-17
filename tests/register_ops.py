@@ -9,8 +9,8 @@ import vllm_xpu_kernels._xpu_C  # noqa: F401
 
 
 # layer norm ops
-def rms_norm(out: torch.Tensor, input: torch.Tensor, weight: torch.Tensor,
-             epsilon: float) -> None:
+def rms_norm(out: torch.Tensor, input: torch.Tensor,
+             weight: Optional[torch.Tensor], epsilon: float) -> None:
     # TODO: Remove this contiguous call when the kernel is updated to support
     # non-contiguous input
     input_contiguous = input.contiguous()
@@ -18,7 +18,8 @@ def rms_norm(out: torch.Tensor, input: torch.Tensor, weight: torch.Tensor,
 
 
 def fused_add_rms_norm(input: torch.Tensor, residual: torch.Tensor,
-                       weight: torch.Tensor, epsilon: float) -> None:
+                       weight: Optional[torch.Tensor],
+                       epsilon: float) -> None:
     torch.ops._C.fused_add_rms_norm(input, residual, weight, epsilon)
 
 
@@ -29,6 +30,49 @@ def silu_and_mul(out: torch.Tensor, input: torch.Tensor) -> None:
 def silu_and_mul_quant(out: torch.Tensor, input: torch.Tensor,
                        scale: torch.Tensor) -> None:
     torch.ops._C.silu_and_mul_quant(out, input, scale)
+
+
+def silu_and_mul_per_block_quant(
+    input: torch.Tensor,
+    group_size: int,
+    quant_dtype: torch.dtype,
+    scale_ub: Optional[torch.Tensor] = None,
+    is_scale_transposed: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused SiLU+Mul + per-group dynamic quantization.
+
+    Args:
+        input: [num_tokens, hidden_size * 2]  (gate || up layout)
+        group_size: column group size (64 or 128)
+        quant_dtype: output dtype (float8_e4m3fn, float8_e5m2, or int8)
+        scale_ub: optional scale upper-bound for FP8 output
+        is_scale_transposed: if True, scales are stored as
+            [num_groups, num_tokens] (column-major) rather than row-major
+
+    Returns:
+        (out, scales): out [num_tokens, hidden_size] in quant_dtype,
+                       scales [num_tokens, num_groups] (logical shape)
+    """
+    assert input.ndim == 2
+    num_tokens = input.shape[0]
+    hidden_size = input.shape[-1] // 2
+    num_groups = hidden_size // group_size
+
+    out = torch.empty((num_tokens, hidden_size),
+                      device=input.device,
+                      dtype=quant_dtype)
+    if is_scale_transposed:
+        scales = torch.empty((num_groups, num_tokens),
+                             device=input.device,
+                             dtype=torch.float32).t()
+    else:
+        scales = torch.empty((num_tokens, num_groups),
+                             device=input.device,
+                             dtype=torch.float32)
+
+    torch.ops._C.silu_and_mul_per_block_quant(out, input, scales, group_size,
+                                              scale_ub, is_scale_transposed)
+    return out, scales
 
 
 def gelu_fast(out: torch.Tensor, input: torch.Tensor) -> None:
@@ -53,6 +97,15 @@ def gelu_and_mul(out: torch.Tensor, input: torch.Tensor) -> None:
 
 def gelu_tanh_and_mul(out: torch.Tensor, input: torch.Tensor) -> None:
     torch.ops._C.gelu_tanh_and_mul(out, input)
+
+
+def situ_and_mul(
+    out: torch.Tensor,
+    input: torch.Tensor,
+    beta: float = 1.0,
+    linear_beta: float = -1.0,
+) -> None:
+    torch.ops._C.situ_and_mul(out, input, beta, linear_beta)
 
 
 def fatrelu_and_mul(out: torch.Tensor, input: torch.Tensor,
@@ -108,9 +161,12 @@ def merge_attn_states(
     suffix_output: torch.Tensor,
     suffix_lse: torch.Tensor,
     output_lse: torch.Tensor | None = None,
+    prefill_tokens_with_context: int | None = None,
+    output_scale: torch.Tensor | None = None,
 ) -> None:
     torch.ops._C.merge_attn_states(output, output_lse, prefix_output,
-                                   prefix_lse, suffix_output, suffix_lse)
+                                   prefix_lse, suffix_output, suffix_lse,
+                                   prefill_tokens_with_context, output_scale)
 
 
 def reshape_and_cache(
@@ -354,6 +410,15 @@ def fp8_gemm(input: torch.Tensor, weight: torch.Tensor,
                                      scale_wei, bias)
 
 
+def fp8_bmm(input: torch.Tensor, weight: torch.Tensor,
+            out_dtype: Optional[torch.dtype],
+            scale_act: Optional[torch.Tensor],
+            scale_wei: Optional[torch.Tensor],
+            bias: Optional[torch.Tensor] = None):
+    return torch.ops._xpu_C.fp8_bmm(input, weight, out_dtype, scale_act,
+                                    scale_wei, bias)
+
+
 def fp4_gemm(
     input: torch.Tensor,
     weight: torch.Tensor,
@@ -373,8 +438,13 @@ def fp8_gemm_w8a16(input: torch.Tensor, weight: torch.Tensor,
 
 
 # moe
-def moe_sum(input: torch.Tensor, output: torch.Tensor) -> None:
-    torch.ops._moe_C.moe_sum(input, output)
+def moe_sum(
+    input: torch.Tensor,
+    output: torch.Tensor,
+    topk_ids: Optional[torch.Tensor] = None,
+    expert_map: Optional[torch.Tensor] = None,
+) -> None:
+    torch.ops._moe_C.moe_sum(input, output, topk_ids, expert_map)
 
 
 def moe_lora_align_block_size(
@@ -447,39 +517,22 @@ def batched_moe_align_block_size(
     )
 
 
-def grouped_topk(scores: torch.Tensor, scores_with_bias: torch.Tensor,
-                 num_expert_group: int, topk_group: int, topk: int,
-                 renormalize: bool, routed_scaling_factor: float):
-    return torch.ops._moe_C.grouped_topk(scores, scores_with_bias,
-                                         num_expert_group, topk_group, topk,
-                                         renormalize, routed_scaling_factor)
-
-
-def fused_grouped_topk(
-    hidden_states: torch.Tensor,
-    gating_output: torch.Tensor,
-    topk: int,
-    renormalize: bool,
-    num_expert_group: int,
-    topk_group: int,
-    scoring_func: str = "softmax",
-    routed_scaling_factor: float = 1.0,
-    e_score_correction_bias: Optional[torch.Tensor] = None,
-):
-    return torch.ops._moe_C.fused_grouped_topk(hidden_states, gating_output,
-                                               topk, renormalize,
-                                               num_expert_group, topk_group,
-                                               scoring_func,
-                                               routed_scaling_factor,
-                                               e_score_correction_bias)
+def grouped_topk(scores: torch.Tensor, n_group: int, topk_group: int,
+                 topk: int, renormalize: bool, routed_scaling_factor: float,
+                 bias: torch.Tensor, scoring_func: int):
+    return torch.ops._moe_C.grouped_topk(scores, n_group, topk_group, topk,
+                                         renormalize, routed_scaling_factor,
+                                         bias, scoring_func)
 
 
 def topk_softmax(topk_weights: torch.Tensor, topk_ids: torch.Tensor,
                  token_expert_indices: torch.Tensor,
                  gating_output: torch.Tensor, renormalize: bool,
-                 bias: Optional[torch.Tensor]) -> None:
+                 bias: Optional[torch.Tensor],
+                 is_padding: Optional[torch.Tensor] = None) -> None:
     torch.ops._moe_C.topk_softmax(topk_weights, topk_ids, token_expert_indices,
-                                  gating_output, renormalize, bias)
+                                  gating_output, renormalize, bias,
+                                  is_padding)
 
 
 def swap_blocks(
@@ -523,12 +576,64 @@ def swap_blocks_batch(
     torch.ops._C_cache_ops.swap_blocks_batch(src_ptrs, dst_ptrs, sizes)
 
 
+def xpu_host_register(ptr: torch.Tensor, n_bytes: int) -> bool:
+    """Page-lock a host range and import it into the device context so
+    transfers use direct DMA. Intended for host memory that cannot come from
+    the caching host allocator, such as a shared mmap region. Returns False if
+    registration is unsupported; transfers stay correct but slower.
+
+    ptr is a single-element uint64 tensor holding the raw address rather than
+    a plain Python int: a scalar int64 op argument cannot losslessly carry
+    every 64-bit pointer bit pattern (addresses with bit 63 set, as seen with
+    USM-mapped host allocations on XPU, overflow the signed range and fail to
+    cast from Python), so the address is passed via a uint64 tensor instead,
+    matching the pattern used by swap_blocks_batch."""
+    return torch.ops._C.xpu_host_register(ptr, n_bytes)
+
+
+def xpu_host_unregister(ptr: torch.Tensor) -> bool:
+    """Release a host range previously passed to xpu_host_register.
+
+    ptr is a single-element uint64 tensor holding the raw address; see
+    xpu_host_register for why."""
+    return torch.ops._C.xpu_host_unregister(ptr)
+
+
 def topk_sigmoid(topk_weights: torch.Tensor, topk_ids: torch.Tensor,
                  token_expert_indices: torch.Tensor,
                  gating_output: torch.Tensor, renormalize: bool,
-                 bias: Optional[torch.Tensor]) -> None:
+                 bias: Optional[torch.Tensor],
+                 routed_scaling_factor: float = 1.0,
+                 is_padding: Optional[torch.Tensor] = None) -> None:
     torch.ops._moe_C.topk_sigmoid(topk_weights, topk_ids, token_expert_indices,
-                                  gating_output, renormalize, bias)
+                                  gating_output, renormalize, bias,
+                                  routed_scaling_factor, is_padding)
+
+
+def topk_softplus_sqrt(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    token_expert_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+    renormalize: bool,
+    routed_scaling_factor: float,
+    correction_bias: Optional[torch.Tensor] = None,
+    input_ids: Optional[torch.Tensor] = None,
+    tid2eid: Optional[torch.Tensor] = None,
+    is_padding: Optional[torch.Tensor] = None,
+) -> None:
+    torch.ops._moe_C.topk_softplus_sqrt(
+        topk_weights,
+        topk_ids,
+        token_expert_indices,
+        gating_output,
+        renormalize,
+        routed_scaling_factor,
+        correction_bias,
+        input_ids,
+        tid2eid,
+        is_padding,
+    )
 
 
 def topk_per_row_prefill(
