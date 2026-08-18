@@ -186,8 +186,20 @@ static inline void dnnl_matmul_w8a8_int8(
   arg_handles.emplace_back(DNNL_ARG_SCRATCHPAD, scratchpad_tensor.data_ptr());
 
   auto& strm = GpuStreamManager::Instance().get_stream();
-  auto done =
-      matmul_ext.execute(strm, engine, std::move(arg_handles), arg_off);
+  std::vector<sycl::event> deps;
+  if (const char* dependency = std::getenv(
+          "VLLM_XPU_ONEDNN_INT8_INPUT_DEPENDENCY");
+      dependency != nullptr && dependency[0] == '1' &&
+      dependency[1] == '\0') {
+    // The per-token quantization kernels run on PyTorch's current queue.
+    // Pass that queue tail to oneDNN so the W8A8 LM head cannot consume the
+    // quantized activations or scales before their producers complete.
+    auto& queue = c10::xpu::getCurrentXPUStream().queue();
+    deps.emplace_back(queue.ext_oneapi_submit_barrier());
+    TORCH_WARN_ONCE("VLLM_XPU_ONEDNN_INT8_INPUT_DEPENDENCY reached");
+  }
+  auto done = matmul_ext.execute(
+      strm, engine, std::move(arg_handles), arg_off, std::move(deps));
   if (const char* barrier = std::getenv(
           "VLLM_XPU_ONEDNN_INT8_COMPLETION_BARRIER");
       barrier != nullptr && barrier[0] == '1' && barrier[1] == '\0') {
