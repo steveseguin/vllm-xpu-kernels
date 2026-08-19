@@ -202,23 +202,28 @@ GdnSpecDecodeScratch& get_gdn_spec_decode_scratch(
   entry->local_num_v_heads = local_num_v_heads;
   entry->head_k_dim = head_k_dim;
   entry->head_v_dim = head_v_dim;
-  entry->accepted_state_indices = torch::empty({num_spec_decodes}, int_options);
-  entry->running_state_indices = torch::empty({num_spec_decodes}, int_options);
+  // Zero-initialise every persistent scratch buffer. This scratch is cached
+  // and reused across calls, so any element read before it is written returns
+  // the previous call's residue, making results depend on request history. At
+  // four verifier rows the whole region happened to be written; at five it is
+  // not. Allocation happens once per shape, so the memset is not on the hot path.
+  entry->accepted_state_indices = torch::zeros({num_spec_decodes}, int_options);
+  entry->running_state_indices = torch::zeros({num_spec_decodes}, int_options);
   entry->base_conv_state =
-      torch::empty({num_spec_decodes, conv_history_len, conv_dim}, options);
-  entry->compact_qkvz = torch::empty({total_spec_tokens, qkvz_dim}, options);
-  entry->compact_ba = torch::empty({total_spec_tokens, ba_dim}, options);
-  entry->compact_z = torch::empty(
+      torch::zeros({num_spec_decodes, conv_history_len, conv_dim}, options);
+  entry->compact_qkvz = torch::zeros({total_spec_tokens, qkvz_dim}, options);
+  entry->compact_ba = torch::zeros({total_spec_tokens, ba_dim}, options);
+  entry->compact_z = torch::zeros(
       {total_spec_tokens, local_num_v_heads, head_v_dim}, options);
   entry->has_initial_state = torch::ones({num_spec_decodes}, bool_options);
-  entry->q = torch::empty(
+  entry->q = torch::zeros(
       {total_spec_tokens, local_num_k_heads, head_k_dim}, options);
-  entry->k = torch::empty_like(entry->q);
-  entry->v = torch::empty(
+  entry->k = torch::zeros_like(entry->q);
+  entry->v = torch::zeros(
       {total_spec_tokens, local_num_v_heads, head_v_dim}, options);
-  entry->b = torch::empty({total_spec_tokens, local_num_v_heads}, options);
-  entry->a = torch::empty_like(entry->b);
-  entry->exact_core = torch::empty_like(entry->compact_z);
+  entry->b = torch::zeros({total_spec_tokens, local_num_v_heads}, options);
+  entry->a = torch::zeros_like(entry->b);
+  entry->exact_core = torch::zeros_like(entry->compact_z);
   entry->exact_query_start_loc = torch::arange(2, int_options);
   TORCH_WARN(
       "VLLM_XPU_GDN_SPEC_PERSISTENT_SCRATCH allocated on ",
